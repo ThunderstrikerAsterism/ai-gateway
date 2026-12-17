@@ -1,4 +1,4 @@
-# ai-gateway (M3, 0.8.0)
+# ai-gateway (M3, 0.9.0)
 
 AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9절
 (`ai-orchestration-design.md`, 저장소 밖 로컬 목표 폴더에 있음).
@@ -30,6 +30,10 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
   — 상태 변경. 종결 포함 모든 갱신에 증거 위치 새로고침이 필요하다
 - `open_item_list(status?, owner?, repo?, include_resolved?)` — 등록 항목
   조회(읽기 전용). 오래된 순, `stale` 표시 포함
+- `aggregation_report(owner?, repo?, claimed_resolved?, claimed_total?,
+  claimed_active_unresolved?, claimed_rule_version?)` — 고정된 집계
+  규칙으로 상태별 원수치와 합계를 반환한다(0.9.0, 아래 절). 주장
+  수치를 주면 게이트 집계와 대조해 불일치를 거부한다
 - `github_commit(session_id, token, owner, repo, branch, message, files, deleted_paths, base_sha, idempotency_key?)`
   — commit 토큰 소진 + 실행 페이로드에 대한 강한 사전 검사 재실행 + 원격 브랜치
   HEAD가 base_sha와 같은지 확인한 뒤에야 GitHub Git Data API로
@@ -168,7 +172,7 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
 위치를 필수 필드로 강제한다.
 
 - 등록: `open_item_register`는 항목 ID(예: `ADDR-01F`, `i09`,
-  `issue-42`), 제목, 상태(OPEN/BLOCKED/NOT_VERIFIED/RESOLVED),
+  `issue-42`), 제목, 상태(OPEN/BLOCKED/NOT_VERIFIED/RESOLVED/SUPERSEDED/REVIEW_ONLY),
   증거 원본 위치 1개 이상, 판정 기준, base SHA(세션 선언과 일치)를
   요구한다. 대상 저장소는 인자 > 세션 선언 > `AI_GATEWAY_CI_REPO` >
   전역 순으로 정해진다. 같은 ID 재등록은 거부하고 갱신을 안내한다
@@ -194,6 +198,40 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
 - 데이터는 SQLite `open_items` 테이블과 감사 로그에 남는다.
   `open_item_list`로 조회하고 `gateway_status`가 활성/stale 수를 센다
 
+## 집계 규칙 고정 (0.9.0, 감사 보고서 제안 6순위)
+
+상태별 집계 방식이 그때그때 달라지면 숫자가 부풀려진다. 별무리
+disposition 87건 중 RESOLVED는 4건뿐인데, 규칙을 명시하지 않으면
+"87건 정리"로 읽힌다(감사 패턴 15, 집계 인플레이션). 게이트가
+상태 분류를 규칙으로 고정하고, 집계는 항상 상태별 원수치와 규칙
+버전과 함께 반환한다.
+
+- 분류 기본값: RESOLVED만 `resolved`(해결로 셀 수 있음),
+  OPEN/BLOCKED/NOT_VERIFIED는 `active_unresolved`,
+  SUPERSEDED/REVIEW_ONLY는 `excluded_not_resolved`(보고하되 해결
+  건수에 넣지 않음). 규칙이 없거나 비활성화된 상태는 미분류로,
+  전체와 미해결에는 세지만 해결로는 절대 세지 않는다
+- `aggregation_report`는 `by_status` 원수치, `total`, `resolved`,
+  `active_unresolved`, `excluded_not_resolved`, `unclassified`,
+  `not_resolved`, `rule_version`과 분류 규칙 자체를 함께 반환한다.
+  `gateway_status`의 `aggregation`도 같은 규칙으로 센다
+- 주장 대조: `claimed_resolved`/`claimed_total`/
+  `claimed_active_unresolved`/`claimed_rule_version` 중 하나라도
+  게이트 집계와 다르면 `aggregation_claim_mismatch`로 거부하고
+  `mismatches`(주장값 vs 실제값)와 실제 집계를 돌려주며 감사
+  로그에 남긴다. SUPERSEDED를 해결로 주장하는 집계는 통과하지
+  못한다
+- 규칙 변경은 사용자 CLI 전용이다:
+  `ai-gateway rule-edit set-aggregation-class <STATUS> <class>`
+  (대화형 터미널 + "<STATUS> <class>" 확인 문구). 분류 규칙을
+  disable/enable해도 마찬가지다. 변경하면 `rule_version`이 오르고
+  감사 로그에 남으며, 이전 버전 집계와는 비교할 수 없음을 응답
+  규칙에 명시한다. MCP 도구로는 바꿀 수 없다
+
+이로써 과거 이력 전수감사 제안 1~6순위(CI 상태 자동 조회, 검사
+실행 진입점 감사, 정책 전제 실제 스캔, 증거 원본 위치 등록 강제,
+커밋 마커-변경 종류 일치, 집계 규칙 고정)가 모두 구현됐다.
+
 ## 사용자 승인 채널 (로컬 CLI)
 
 승인 필요 행동(`issue_close`, `policy_change`, 삭제·이동 포함)은 거부되면서
@@ -208,6 +246,7 @@ ai-gateway rule-edit list            # 금지 용어 규칙 목록 (읽기 전�
 ai-gateway rule-edit add <pattern>   # 금지 용어 추가 (대화형 + 확인 문구)
 ai-gateway rule-edit add-marker-path <glob>  # [ci checkpoint] 필수 경로 규칙 추가
 ai-gateway rule-edit add-docs-path <glob>    # 문서 경로 규칙 추가 ([skip ci] 허용)
+ai-gateway rule-edit set-aggregation-class <STATUS> <class>  # 집계 분류 변경 (버전 상승)
 ai-gateway rule-edit disable <id>    # 규칙 비활성화 (대화형 + 확인 문구)
 ai-gateway rule-edit enable <id>     # 규칙 활성화 (대화형 + 확인 문구)
 ```
@@ -246,7 +285,7 @@ stdout이 모두 TTY가 아니면 거부하고, 대화형이어도 승인 대상
   승인 소진과 토큰 소진은 조건부 UPDATE 트랜잭션이라, 같은 DB를 보는
   게이트 프로세스가 여럿이어도 토큰 1회 사용이 깨지지 않는다
 
-검증: `cargo build` 경고 0, `cargo test` 60개 통과(M1/M2/M3 케이스 +
+검증: `cargo build` 경고 0, `cargo test` 63개 통과(M1/M2/M3 케이스 +
 재시작 후 세션·토큰 유지, 만료 거부, 동시 프로세스 토큰 1회 사용,
 구 스키마 DB 마이그레이션, 빈 GitHub 토큰=없음 취급, 비대화형
 approve/rule-edit 거부, 확인 문구 불일치 시 미승인, 0.4.0 CI 자동 조회:
@@ -267,10 +306,13 @@ approve/rule-edit 거부, 확인 문구 불일치 시 미승인, 0.4.0 CI 자동
 계약+마커 없음 거부와 violations 명시, 승인으로 우회 불가, 문서만+
 [skip ci] 통과, 코드+[skip ci] 거부, 코드+[ci defer]/[ci checkpoint]
 통과, 마커 충돌 거부, 마커 없는 일반 변경은 경고 후 발급, 분류
-규칙 CLI 조정, github_commit 실행 단계 재검사).
+규칙 CLI 조정, github_commit 실행 단계 재검사, 0.9.0 집계 규칙
+고정: SUPERSEDED/REVIEW_ONLY가 해결로 세어지지 않음, 주장 수치
+불일치 거부와 감사 기록, 규칙 변경 CLI 전용·확인 문구·버전 상승).
 목 GitHub 서버 기반이다. 실클라이언트에서 0.4.0 CI 조회와 0.5.0
 고아 검사 감사, 0.6.0 정책 전제 스캔, 0.7.0 증거 원본 위치 등록,
-0.8.0 커밋 마커 검사가 동작하는지는 아직 NOT_VERIFIED다.
+0.8.0 커밋 마커 검사, 0.9.0 집계 규칙 고정이 동작하는지는 아직
+NOT_VERIFIED다.
 실클라이언트: 2026-12-17 Codex 0.172.0 재검증(기준 `83ac982`, 0.3.1)에서
 연결 9도구, 선언(sess-2), 다음 턴 확인 CONFIRMED·정상 발급 ISSUED,
 금지 용어 거부, 삭제 승인 전 거부→승인 후 발급까지 PASS였고 턴 간
@@ -336,7 +378,6 @@ stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. 
   github_owner/github_repo 선언 또는 AI_GATEWAY_CI_REPO 설정 후
   연속 실패 저장소에서 거부·인지 후 발급 확인), Muse Code/Claude
   Code 연결 검증 (절차·실측 기록은 docs/client-verification.md)
-- 감사 보고서 제안 6순위부터: 집계 규칙 고정
 - 0.5.0 고아 검사 감사 실클라이언트 재검증 (도구 10개 확인,
   check_entrypoint_audit 실행, 고아 있는 저장소에서 commit 토큰
   거부·인지 후 발급 확인), 0.6.0 정책 전제 스캔 실클라이언트
@@ -346,4 +387,7 @@ stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. 
   위치 없는 등록 거부, 위치 등록 후 조회, 등록 항목 있는 이슈
   종결 시 evidence_location 요구 확인), 0.8.0 커밋 마커 검사
   실클라이언트 재검증 (보안/워크플로 경로+[skip ci]/[ci defer] 거부,
-  문서만+[skip ci] 발급, 마커 없는 일반 변경 경고 후 발급 확인)
+  문서만+[skip ci] 발급, 마커 없는 일반 변경 경고 후 발급 확인),
+  0.9.0 집계 규칙 고정 실클라이언트 재검증 (도구 14개 확인,
+  aggregation_report 원수치·규칙 버전 확인, SUPERSEDED를 해결로
+  주장하면 거부되는지 확인)

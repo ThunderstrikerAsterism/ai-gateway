@@ -62,6 +62,18 @@
 //! hard check: user approval never overrides it, and github_commit
 //! re-runs it on the execution payload before burning the token.
 //!
+//! Aggregation rules (audit proposal 6, pattern 15): status counts
+//! must not inflate progress. The classification of each open-item
+//! status (resolved / active_unresolved / excluded_not_resolved)
+//! lives in the rules table, seeded so only RESOLVED counts as
+//! resolved — SUPERSEDED and REVIEW_ONLY are reported separately,
+//! never folded into the resolved count. `aggregation_report`
+//! returns per-status raw counts together with the rule version and
+//! the classification, and refuses caller-claimed totals that do not
+//! match. Changing a classification is user-CLI only and bumps the
+//! rule version; aggregates from different versions are explicitly
+//! not comparable.
+//!
 //! Sessions and tokens are persisted in SQLite (hash only for tokens):
 //! real MCP clients such as Codex spawn a fresh gateway process per
 //! turn, so in-memory state would lose the declared session between
@@ -218,10 +230,32 @@ const DEFAULT_MARKER_DOCS_RULES: &[&str] = &[
 const SESSION_TTL_SECONDS: i64 = 24 * 60 * 60;
 
 /// Open-item statuses (audit proposal 4). OPEN/BLOCKED/NOT_VERIFIED
-/// are active; RESOLVED is terminal. Every registration and every
-/// status change must carry at least one evidence source location.
-const OPEN_ITEM_STATUSES: &[&str] = &["OPEN", "BLOCKED", "NOT_VERIFIED", "RESOLVED"];
+/// are active; RESOLVED, SUPERSEDED, and REVIEW_ONLY are non-active.
+/// Every registration and every status change must carry at least
+/// one evidence source location.
+const OPEN_ITEM_STATUSES: &[&str] = &[
+    "OPEN", "BLOCKED", "NOT_VERIFIED", "RESOLVED", "SUPERSEDED", "REVIEW_ONLY",
+];
 const OPEN_ITEM_ACTIVE_STATUSES: &[&str] = &["OPEN", "BLOCKED", "NOT_VERIFIED"];
+
+/// Aggregation classes (audit proposal 6, pattern 15). Only a status
+/// classified `resolved` may be counted as resolved; SUPERSEDED and
+/// REVIEW_ONLY are `excluded_not_resolved` — reported, never folded
+/// into progress. Seeded into the rules table as kind
+/// `aggregation_status_class` (pattern = status, severity = class);
+/// the user can change a class only via `ai-gateway rule-edit
+/// set-aggregation-class`, which bumps the aggregation rule version
+/// so aggregates from different versions are not comparable.
+const AGGREGATION_CLASSES: &[&str] =
+    &["resolved", "active_unresolved", "excluded_not_resolved"];
+const DEFAULT_AGGREGATION_CLASSES: &[(&str, &str)] = &[
+    ("OPEN", "active_unresolved"),
+    ("BLOCKED", "active_unresolved"),
+    ("NOT_VERIFIED", "active_unresolved"),
+    ("RESOLVED", "resolved"),
+    ("SUPERSEDED", "excluded_not_resolved"),
+    ("REVIEW_ONLY", "excluded_not_resolved"),
+];
 
 /// An active open item not re-reviewed for this long is stale: the
 /// audit's remedy for pattern 14 is forced periodic re-review, so a
@@ -631,7 +665,7 @@ struct OpenItemRegisterParams {
     item_id: String,
     /// What is unresolved, in one line.
     title: String,
-    /// OPEN (default), BLOCKED, NOT_VERIFIED, or RESOLVED.
+    /// OPEN (default), BLOCKED, NOT_VERIFIED, RESOLVED, SUPERSEDED, or REVIEW_ONLY.
     #[serde(default)]
     status: Option<String>,
     /// Where the deciding evidence lives; at least one is required.
@@ -661,7 +695,7 @@ struct OpenItemUpdateParams {
     session_id: String,
     /// Registered item id.
     item_id: String,
-    /// New status: OPEN, BLOCKED, NOT_VERIFIED, or RESOLVED. Repeating
+    /// New status: OPEN, BLOCKED, NOT_VERIFIED, RESOLVED, SUPERSEDED, or REVIEW_ONLY. Repeating
     /// the current status with fresh evidence counts as the periodic
     /// re-review and clears staleness.
     status: String,
@@ -680,7 +714,7 @@ struct OpenItemUpdateParams {
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 struct OpenItemListParams {
-    /// Filter by status (OPEN, BLOCKED, NOT_VERIFIED, RESOLVED).
+    /// Filter by status (OPEN, BLOCKED, NOT_VERIFIED, RESOLVED, SUPERSEDED, REVIEW_ONLY).
     #[serde(default)]
     status: Option<String>,
     /// Filter by repository owner.
@@ -689,9 +723,34 @@ struct OpenItemListParams {
     /// Filter by repository name.
     #[serde(default)]
     repo: Option<String>,
-    /// Include RESOLVED items (default: active items only).
+    /// Include non-active items (RESOLVED/SUPERSEDED/REVIEW_ONLY; default: active only).
     #[serde(default)]
     include_resolved: bool,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+struct AggregationReportParams {
+    /// Filter by repository owner.
+    #[serde(default)]
+    owner: Option<String>,
+    /// Filter by repository name.
+    #[serde(default)]
+    repo: Option<String>,
+    /// Caller-claimed resolved count, checked against the gateway's
+    /// fixed aggregation rule. A mismatch is refused, so SUPERSEDED
+    /// or REVIEW_ONLY items cannot be claimed as resolved.
+    #[serde(default)]
+    claimed_resolved: Option<i64>,
+    /// Caller-claimed total item count, checked the same way.
+    #[serde(default)]
+    claimed_total: Option<i64>,
+    /// Caller-claimed active-unresolved count, checked the same way.
+    #[serde(default)]
+    claimed_active_unresolved: Option<i64>,
+    /// Rule version the caller's claim was computed under. A claim
+    /// from a different version is refused as not comparable.
+    #[serde(default)]
+    claimed_rule_version: Option<i64>,
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -1718,6 +1777,95 @@ impl Inner {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
     }
+
+    /// Current aggregation rule: version + status classification from
+    /// the rules table (audit proposal 6). A status with no enabled
+    /// rule, or a class outside AGGREGATION_CLASSES, is unclassified
+    /// and therefore never counts as resolved.
+    fn aggregation_rule(&self) -> (i64, std::collections::BTreeMap<String, String>) {
+        let version = self
+            .db
+            .query_row(
+                "SELECT value FROM gateway_counters
+                 WHERE name = 'aggregation_rule_version'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(1);
+        let mut classes = std::collections::BTreeMap::new();
+        if let Ok(mut stmt) = self.db.prepare(
+            "SELECT pattern, severity FROM rules
+             WHERE kind = 'aggregation_status_class' AND enabled = 1",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    if AGGREGATION_CLASSES.contains(&row.1.as_str()) {
+                        classes.insert(row.0, row.1);
+                    }
+                }
+            }
+        }
+        (version, classes)
+    }
+
+    /// Fixed-rule aggregate over registered open items (audit
+    /// proposal 6, pattern 15). Per-status raw counts always travel
+    /// with the totals and the rule version, so a reader can see
+    /// exactly what was folded into "resolved" — SUPERSEDED and
+    /// REVIEW_ONLY are excluded_not_resolved by default and cannot
+    /// inflate progress. Unknown/unclassified statuses count toward
+    /// the total and not_resolved, never toward resolved.
+    fn aggregation_value(
+        &self,
+        owner: Option<&str>,
+        repo: Option<&str>,
+        now: i64,
+    ) -> Result<serde_json::Value, String> {
+        let items = self.load_open_items()?;
+        let (version, classes) = self.aggregation_rule();
+        let mut by_status = serde_json::Map::new();
+        for status in OPEN_ITEM_STATUSES {
+            by_status.insert(status.to_string(), serde_json::json!(0));
+        }
+        let (mut total, mut resolved, mut active, mut excluded, mut unclassified) =
+            (0i64, 0i64, 0i64, 0i64, 0i64);
+        for item in items.iter().filter(|item| {
+            owner.map(|o| item.owner.as_deref() == Some(o)).unwrap_or(true)
+                && repo.map(|r| item.repo.as_deref() == Some(r)).unwrap_or(true)
+        }) {
+            total += 1;
+            let entry = by_status
+                .entry(item.status.clone())
+                .or_insert_with(|| serde_json::json!(0));
+            *entry = serde_json::json!(entry.as_i64().unwrap_or(0) + 1);
+            match classes.get(&item.status).map(|c| c.as_str()) {
+                Some("resolved") => resolved += 1,
+                Some("active_unresolved") => active += 1,
+                Some("excluded_not_resolved") => excluded += 1,
+                _ => unclassified += 1,
+            }
+        }
+        Ok(serde_json::json!({
+            "rule_version": version,
+            "rule": {
+                "classes": classes,
+                "resolved_definition": "only statuses classified 'resolved' count as resolved; SUPERSEDED and REVIEW_ONLY are excluded_not_resolved by default and are never folded into the resolved count",
+                "unclassified_policy": "a status with no enabled aggregation rule counts toward total and not_resolved, never toward resolved",
+                "comparability": "aggregates are comparable only within the same rule_version; a rule change bumps the version (user CLI only) and older aggregates must not be compared with newer ones",
+            },
+            "filter": {"owner": owner, "repo": repo},
+            "generated_at": now,
+            "by_status": by_status,
+            "total": total,
+            "resolved": resolved,
+            "active_unresolved": active,
+            "excluded_not_resolved": excluded,
+            "unclassified": unclassified,
+            "not_resolved": total - resolved,
+        }))
+    }
 }
 
 fn open_item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenItem> {
@@ -1840,6 +1988,18 @@ fn open_db(db_path: &str) -> anyhow::Result<Connection> {
             params![pattern, category, now_unix()],
         )?;
     }
+    db.execute(
+        "INSERT OR IGNORE INTO gateway_counters (name, value)
+         VALUES ('aggregation_rule_version', 1)",
+        [],
+    )?;
+    for (status, class) in DEFAULT_AGGREGATION_CLASSES {
+        db.execute(
+            "INSERT OR IGNORE INTO rules (kind, pattern, severity, enabled, created_at, updated_at)
+             VALUES ('aggregation_status_class', ?1, ?2, 1, ?3, ?3)",
+            params![status, class, now_unix()],
+        )?;
+    }
     for pattern in DEFAULT_MARKER_DOCS_RULES {
         db.execute(
             "INSERT OR IGNORE INTO rules (kind, pattern, severity, enabled, created_at, updated_at)
@@ -1922,6 +2082,7 @@ impl Gateway {
             "tools": ["gateway_status", "session_declare", "instruction_confirm",
                       "token_request", "token_consume", "check_entrypoint_audit",
                       "open_item_register", "open_item_update", "open_item_list",
+                      "aggregation_report",
                       "github_commit", "github_issue_comment", "github_issue_close",
                       "session_close"],
             "github_write_proxy": {
@@ -1961,6 +2122,8 @@ impl Gateway {
                 "active": open_items_active,
                 "stale": open_items_stale,
             },
+            "aggregation": inner.aggregation_value(None, None, now_unix())
+                .unwrap_or_else(|_| serde_json::json!({"error": "aggregation unavailable"})),
             "approval_required_actions": APPROVAL_REQUIRED_ACTIONS,
             "approval_channel": "local CLI only (ai-gateway approve <approval_id>); no MCP approve tool",
             "rules_enabled": rules_enabled,
@@ -4879,7 +5042,7 @@ impl Gateway {
         let status = p.status.clone().unwrap_or_else(|| "OPEN".into());
         if !OPEN_ITEM_STATUSES.contains(&status.as_str()) {
             return reject("invalid_status",
-                "status must be OPEN, BLOCKED, NOT_VERIFIED, or RESOLVED");
+                "status must be OPEN, BLOCKED, NOT_VERIFIED, RESOLVED, SUPERSEDED, or REVIEW_ONLY");
         }
         if p.title.trim().is_empty() || p.decision_criteria.trim().is_empty() {
             return reject("open_item_incomplete",
@@ -4981,7 +5144,7 @@ impl Gateway {
         };
         if !OPEN_ITEM_STATUSES.contains(&p.status.as_str()) {
             return reject("invalid_status",
-                "status must be OPEN, BLOCKED, NOT_VERIFIED, or RESOLVED");
+                "status must be OPEN, BLOCKED, NOT_VERIFIED, RESOLVED, SUPERSEDED, or REVIEW_ONLY");
         }
         if p.base_sha != session.base_sha {
             return reject("base_sha_mismatch",
@@ -5061,7 +5224,7 @@ impl Gateway {
             if !OPEN_ITEM_STATUSES.contains(&status.as_str()) {
                 return serde_json::json!({
                     "verdict": "REJECTED", "code": "invalid_status",
-                    "reason": "status must be OPEN, BLOCKED, NOT_VERIFIED, or RESOLVED",
+                    "reason": "status must be OPEN, BLOCKED, NOT_VERIFIED, RESOLVED, SUPERSEDED, or REVIEW_ONLY",
                 });
             }
         }
@@ -5084,6 +5247,66 @@ impl Gateway {
             "stale_count": filtered.iter().filter(|i| i.stale(now)).count(),
             "items": filtered.iter().map(|i| i.to_json(now)).collect::<Vec<_>>(),
         })
+    }
+
+    /// Fixed-rule status aggregation (audit proposal 6). Without
+    /// claims this is a read-only report; with claimed totals it is
+    /// a check — any claim that does not match the gateway's own
+    /// count under the current rule version is refused and
+    /// audit-logged, so progress cannot be inflated by re-adding
+    /// SUPERSEDED/REVIEW_ONLY items into "resolved".
+    fn run_aggregation_report(&self, p: AggregationReportParams, now: i64) -> serde_json::Value {
+        let inner = self.inner.lock().unwrap();
+        let report = match inner.aggregation_value(p.owner.as_deref(), p.repo.as_deref(), now) {
+            Ok(v) => v,
+            Err(_) => return Inner::audit_unavailable(),
+        };
+        let claims: [(&str, Option<i64>, i64); 4] = [
+            ("claimed_resolved", p.claimed_resolved, report["resolved"].as_i64().unwrap_or(-1)),
+            ("claimed_total", p.claimed_total, report["total"].as_i64().unwrap_or(-1)),
+            ("claimed_active_unresolved", p.claimed_active_unresolved,
+             report["active_unresolved"].as_i64().unwrap_or(-1)),
+            ("claimed_rule_version", p.claimed_rule_version,
+             report["rule_version"].as_i64().unwrap_or(-1)),
+        ];
+        let mismatches: Vec<serde_json::Value> = claims
+            .iter()
+            .filter_map(|(field, claimed, actual)| match claimed {
+                Some(c) if *c != *actual => Some(serde_json::json!({
+                    "field": field, "claimed": c, "actual": actual,
+                })),
+                _ => None,
+            })
+            .collect();
+        if mismatches.is_empty() {
+            let mut out = report;
+            if let Some(o) = out.as_object_mut() {
+                o.insert("verdict".into(), serde_json::json!("REPORTED"));
+            }
+            return out;
+        }
+        let reason = "claimed aggregate does not match the gateway count under the \
+                      current aggregation rule version; SUPERSEDED/REVIEW_ONLY items \
+                      are not resolved, and aggregates from another rule version \
+                      are not comparable";
+        match inner.audit(
+            now, None, "aggregation_report", Some("aggregation_report"),
+            "REJECTED", reason, None,
+            &serde_json::json!({"code": "aggregation_claim_mismatch",
+                                "mismatches": mismatches, "report": report}),
+        ) {
+            Ok(()) => {
+                let mut out = report;
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("verdict".into(), serde_json::json!("REJECTED"));
+                    o.insert("code".into(), serde_json::json!("aggregation_claim_mismatch"));
+                    o.insert("reason".into(), serde_json::json!(reason));
+                    o.insert("mismatches".into(), serde_json::json!(mismatches));
+                }
+                out
+            }
+            Err(_) => Inner::audit_unavailable(),
+        }
     }
 
     fn exec_session_close(&self, p: SessionCloseParams, now: i64) -> serde_json::Value {
@@ -5264,7 +5487,7 @@ impl Gateway {
         self.register_open_item(p, now_unix()).to_string()
     }
 
-    #[tool(description = "Change a registered open item's status (OPEN, BLOCKED, NOT_VERIFIED, RESOLVED). Every update, closure included, must refresh evidence_locations with at least one followable location; locations merge with existing ones. Repeating the current status with fresh evidence is the periodic re-review and clears staleness.")]
+    #[tool(description = "Change a registered open item's status (OPEN, BLOCKED, NOT_VERIFIED, RESOLVED, SUPERSEDED, REVIEW_ONLY). Every update, closure included, must refresh evidence_locations with at least one followable location; locations merge with existing ones. Repeating the current status with fresh evidence is the periodic re-review and clears staleness.")]
     fn open_item_update(&self, Parameters(p): Parameters<OpenItemUpdateParams>) -> String {
         self.update_open_item(p, now_unix()).to_string()
     }
@@ -5272,6 +5495,11 @@ impl Gateway {
     #[tool(description = "List registered open items, stalest first, with evidence locations and a stale flag (active and unreviewed for 30+ days). Defaults to active items; filter by status/owner/repo or include_resolved. Read-only.")]
     fn open_item_list(&self, Parameters(p): Parameters<OpenItemListParams>) -> String {
         self.list_open_items(p, now_unix()).to_string()
+    }
+
+    #[tool(description = "Fixed-rule aggregation of registered open items by status (audit pattern 15): per-status raw counts plus total/resolved/active_unresolved/excluded_not_resolved under the gateway's versioned aggregation rule. Only statuses classified 'resolved' (RESOLVED by default) count as resolved; SUPERSEDED and REVIEW_ONLY are reported separately and never folded into progress. Optional claimed_resolved/claimed_total/claimed_active_unresolved/claimed_rule_version are checked against the gateway count and a mismatch is refused. Rule changes are user-CLI only and bump rule_version; aggregates from different versions are not comparable. Read-only unless a claim is refused.")]
+    fn aggregation_report(&self, Parameters(p): Parameters<AggregationReportParams>) -> String {
+        self.run_aggregation_report(p, now_unix()).to_string()
     }
 
     #[tool(description = "Proxy a GitHub commit through the gateway: consumes a commit token, re-runs the hard pre-checks on the execution payload, verifies the remote branch HEAD still equals base_sha, then creates blobs/tree/commit and moves the ref via the GitHub API using the gateway-held credential. Deletion commits need a token issued with user approval. Refusals before the write do not burn the token; an API failure after the burn leaves it burned. Optional idempotency_key replays a completed execution.")]
@@ -5361,7 +5589,8 @@ fn cli_mutation_command(args: &[String]) -> Option<&'static str> {
     match args.first().map(|s| s.as_str()) {
         Some("approve") => Some("approve"),
         Some("rule-edit") => match args.get(1).map(|s| s.as_str()) {
-            Some("add" | "add-marker-path" | "add-docs-path" | "disable" | "enable") => {
+            Some("add" | "add-marker-path" | "add-docs-path" | "set-aggregation-class"
+                 | "disable" | "enable") => {
                 Some("rule-edit")
             }
             _ => None,
@@ -5558,6 +5787,10 @@ fn cli_approvals(db_path: &str) -> anyhow::Result<String> {
 fn rule_edit_confirmation_phrase(args: &[String]) -> Option<String> {
     match args.first().map(|s| s.as_str()) {
         Some("add" | "add-marker-path" | "add-docs-path") => args.get(1).cloned(),
+        Some("set-aggregation-class") => match (args.get(1), args.get(2)) {
+            (Some(status), Some(class)) => Some(format!("{status} {class}")),
+            _ => None,
+        },
         Some(op @ ("disable" | "enable")) => args.get(1).map(|id| format!("{op} {id}")),
         _ => None,
     }
@@ -5573,6 +5806,15 @@ fn rule_edit_summary(args: &[String]) -> String {
                 _ => "forbidden_term",
             },
             args.get(1).map(|s| s.as_str()).unwrap_or("")
+        ),
+        Some("set-aggregation-class") => format!(
+            "규칙 변경 요약 / rule change summary\n- op: set-aggregation-class\n\
+             - status: {}\n- new class: {}\n\
+             - 집계 규칙 버전이 올라가고, 이전 버전 집계와는 비교할 수 없게 됩니다 / \
+             the aggregation rule version bumps; aggregates from the previous \
+             version become not comparable",
+            args.get(1).map(|s| s.as_str()).unwrap_or(""),
+            args.get(2).map(|s| s.as_str()).unwrap_or("")
         ),
         Some(op @ ("disable" | "enable")) => format!(
             "규칙 변경 요약 / rule change summary\n- op: {op}\n- rule_id: {}",
@@ -5653,11 +5895,78 @@ fn cli_rule_edit_confirmed(
             tx.commit()?;
             Ok(format!("{kind} enabled: {pattern:?}"))
         }
+        Some("set-aggregation-class") => {
+            let status = args.get(1).ok_or_else(|| {
+                anyhow::anyhow!("usage: rule-edit set-aggregation-class <STATUS> <class>")
+            })?;
+            let class = args.get(2).ok_or_else(|| {
+                anyhow::anyhow!("usage: rule-edit set-aggregation-class <STATUS> <class>")
+            })?;
+            if !OPEN_ITEM_STATUSES.contains(&status.as_str()) {
+                anyhow::bail!(
+                    "unknown status {status:?} (one of {})",
+                    OPEN_ITEM_STATUSES.join(", ")
+                );
+            }
+            if !AGGREGATION_CLASSES.contains(&class.as_str()) {
+                anyhow::bail!(
+                    "unknown aggregation class {class:?} (one of {})",
+                    AGGREGATION_CLASSES.join(", ")
+                );
+            }
+            let old_class: Option<String> = db
+                .query_row(
+                    "SELECT severity FROM rules
+                     WHERE kind = 'aggregation_status_class' AND pattern = ?1",
+                    params![status],
+                    |r| r.get(0),
+                )
+                .ok();
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO rules (kind, pattern, severity, enabled, created_at, updated_at)
+                 VALUES ('aggregation_status_class', ?1, ?2, 1, ?3, ?3)
+                 ON CONFLICT(kind, pattern)
+                 DO UPDATE SET severity = ?2, enabled = 1, updated_at = ?3",
+                params![status, class, now],
+            )?;
+            tx.execute(
+                "INSERT INTO gateway_counters (name, value)
+                 VALUES ('aggregation_rule_version', 2)
+                 ON CONFLICT(name) DO UPDATE SET value = value + 1",
+                [],
+            )?;
+            let version: i64 = tx.query_row(
+                "SELECT value FROM gateway_counters
+                 WHERE name = 'aggregation_rule_version'",
+                [],
+                |r| r.get(0),
+            )?;
+            cli_audit(
+                &tx,
+                "rule_edit",
+                "CHANGED",
+                "",
+                &serde_json::json!({"op": "set-aggregation-class", "status": status,
+                                    "old_class": old_class, "new_class": class,
+                                    "aggregation_rule_version": version}),
+            )?;
+            tx.commit()?;
+            Ok(format!(
+                "aggregation class {status} = {class}; rule_version is now {version} \
+                 (aggregates from earlier versions are not comparable)"
+            ))
+        }
         Some(op @ ("disable" | "enable")) => {
             let id: i64 = args
                 .get(1)
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| anyhow::anyhow!("usage: rule-edit {op} <rule_id>"))?;
+            let kind: Option<String> = db
+                .query_row("SELECT kind FROM rules WHERE id = ?1", params![id], |r| {
+                    r.get(0)
+                })
+                .ok();
             let tx = db.transaction()?;
             let changed = tx.execute(
                 "UPDATE rules SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
@@ -5666,18 +5975,36 @@ fn cli_rule_edit_confirmed(
             if changed == 0 {
                 anyhow::bail!("unknown rule id: {id}");
             }
+            // Toggling an aggregation classification changes the rule,
+            // so the version bumps like any other aggregation change.
+            let mut version: Option<i64> = None;
+            if kind.as_deref() == Some("aggregation_status_class") {
+                tx.execute(
+                    "INSERT INTO gateway_counters (name, value)
+                     VALUES ('aggregation_rule_version', 2)
+                     ON CONFLICT(name) DO UPDATE SET value = value + 1",
+                    [],
+                )?;
+                version = Some(tx.query_row(
+                    "SELECT value FROM gateway_counters
+                     WHERE name = 'aggregation_rule_version'",
+                    [],
+                    |r| r.get(0),
+                )?);
+            }
             cli_audit(
                 &tx,
                 "rule_edit",
                 "CHANGED",
                 "",
-                &serde_json::json!({"op": op, "rule_id": id}),
+                &serde_json::json!({"op": op, "rule_id": id, "kind": kind,
+                                    "aggregation_rule_version": version}),
             )?;
             tx.commit()?;
             Ok(format!("rule {id} {op}d"))
         }
         Some(other) => anyhow::bail!(
-            "unknown rule-edit command: {other} (list | add <pattern> | add-marker-path <glob> | add-docs-path <glob> | disable <id> | enable <id>)"
+            "unknown rule-edit command: {other} (list | add <pattern> | add-marker-path <glob> | add-docs-path <glob> | set-aggregation-class <STATUS> <class> | disable <id> | enable <id>)"
         ),
     }
 }
@@ -5699,7 +6026,7 @@ const CLI_USAGE: &str = "usage:
   ai-gateway [--db <path>]                 run the stdio MCP server
   ai-gateway approve <approval_id> [--db <path>]
   ai-gateway approvals [--db <path>]       list pending/approved approvals
-  ai-gateway rule-edit list|add <pattern>|add-marker-path <glob>|add-docs-path <glob>|disable <id>|enable <id> [--db <path>]
+  ai-gateway rule-edit list|add <pattern>|add-marker-path <glob>|add-docs-path <glob>|set-aggregation-class <STATUS> <class>|disable <id>|enable <id> [--db <path>]
 The database path defaults to $AI_GATEWAY_DB or ./ai-gateway.db.
 approve and mutating rule-edit are user-only: they are not MCP tools,
 run only in an interactive terminal (stdin/stdout TTYs), and require
@@ -8020,7 +8347,7 @@ mod tests {
         assert_eq!(v["stale_count"], 0);
         let status = g.status();
         assert_eq!(status["open_items"]["active"], 1, "{status}");
-        assert_eq!(status["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(status["tools"].as_array().unwrap().len(), 14);
     }
 
     #[test]
@@ -8211,4 +8538,127 @@ mod tests {
         let _ = std::fs::remove_file(&db);
     }
 
+    // ---- Aggregation rules (audit proposal 6, pattern 15) ----
+
+    fn register_with_status(g: &Gateway, session: &str, item_id: &str, status: &str) {
+        let mut p = register_params(session, item_id, vec!["repo:docs/x.md"]);
+        p.status = Some(status.into());
+        let v = g.register_open_item(p, NOW);
+        assert_eq!(v["verdict"], "REGISTERED", "{v}");
+    }
+
+    #[test]
+    fn aggregation_counts_only_resolved_as_resolved() {
+        let g = gateway();
+        let id = confirmed(&g);
+        // The 별무리 disposition shape: mostly SUPERSEDED, few RESOLVED.
+        register_with_status(&g, &id, "a-open", "OPEN");
+        register_with_status(&g, &id, "b-blocked", "BLOCKED");
+        register_with_status(&g, &id, "c-unverified", "NOT_VERIFIED");
+        register_with_status(&g, &id, "d-resolved", "RESOLVED");
+        register_with_status(&g, &id, "e-superseded", "SUPERSEDED");
+        register_with_status(&g, &id, "f-superseded", "SUPERSEDED");
+        register_with_status(&g, &id, "g-review", "REVIEW_ONLY");
+        let v = g.run_aggregation_report(AggregationReportParams::default(), NOW);
+        assert_eq!(v["verdict"], "REPORTED", "{v}");
+        assert_eq!(v["rule_version"], 1);
+        assert_eq!(v["total"], 7);
+        assert_eq!(v["resolved"], 1, "SUPERSEDED/REVIEW_ONLY must not inflate: {v}");
+        assert_eq!(v["active_unresolved"], 3);
+        assert_eq!(v["excluded_not_resolved"], 3);
+        assert_eq!(v["unclassified"], 0);
+        assert_eq!(v["not_resolved"], 6);
+        assert_eq!(v["by_status"]["SUPERSEDED"], 2);
+        assert_eq!(v["by_status"]["REVIEW_ONLY"], 1);
+        assert_eq!(v["rule"]["classes"]["SUPERSEDED"], "excluded_not_resolved");
+        // gateway_status carries the same fixed-rule aggregate.
+        let status = g.status();
+        assert_eq!(status["aggregation"]["resolved"], 1, "{status}");
+        assert_eq!(status["aggregation"]["rule_version"], 1);
+    }
+
+    #[test]
+    fn aggregation_claim_mismatch_is_refused() {
+        let g = gateway();
+        let id = confirmed(&g);
+        register_with_status(&g, &id, "d-resolved", "RESOLVED");
+        register_with_status(&g, &id, "e-superseded", "SUPERSEDED");
+        register_with_status(&g, &id, "g-review", "REVIEW_ONLY");
+        // Claiming all three as resolved (the inflation move): refused.
+        let v = g.run_aggregation_report(
+            AggregationReportParams { claimed_resolved: Some(3), ..Default::default() },
+            NOW,
+        );
+        assert_eq!(v["verdict"], "REJECTED", "{v}");
+        assert_eq!(v["code"], "aggregation_claim_mismatch");
+        assert_eq!(v["mismatches"][0]["field"], "claimed_resolved");
+        assert_eq!(v["mismatches"][0]["claimed"], 3);
+        assert_eq!(v["mismatches"][0]["actual"], 1);
+        assert_eq!(v["resolved"], 1);
+        assert_eq!(audit_count(&g, "aggregation_report", "REJECTED"), 1);
+        // An honest claim under the current version passes.
+        let v = g.run_aggregation_report(
+            AggregationReportParams {
+                claimed_resolved: Some(1),
+                claimed_total: Some(3),
+                claimed_active_unresolved: Some(0),
+                claimed_rule_version: Some(1),
+                ..Default::default()
+            },
+            NOW,
+        );
+        assert_eq!(v["verdict"], "REPORTED", "{v}");
+        // A claim from another rule version is not comparable: refused.
+        let v = g.run_aggregation_report(
+            AggregationReportParams { claimed_rule_version: Some(99), ..Default::default() },
+            NOW,
+        );
+        assert_eq!(v["code"], "aggregation_claim_mismatch", "{v}");
+    }
+
+    #[test]
+    fn aggregation_rule_change_is_cli_only_and_bumps_version() {
+        // No MCP tool changes aggregation rules.
+        let g = gateway();
+        let tools = g.status()["tools"].as_array().unwrap().clone();
+        assert!(tools.iter().any(|t| t == "aggregation_report"));
+        assert!(!tools.iter().any(|t| t.as_str().unwrap().contains("rule")));
+        // The CLI op is a mutating rule-edit (TTY gate applies).
+        let v = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            cli_mutation_command(&v(&["rule-edit", "set-aggregation-class", "SUPERSEDED", "resolved"])),
+            Some("rule-edit")
+        );
+        assert_eq!(
+            rule_edit_confirmation_phrase(&v(&["set-aggregation-class", "SUPERSEDED", "resolved"])),
+            Some("SUPERSEDED resolved".to_string())
+        );
+        // Wrong confirmation phrase: refused, rule unchanged.
+        let db = std::env::temp_dir()
+            .join(format!("ai-gateway-agg-test-{}.db", std::process::id()))
+            .to_string_lossy()
+            .to_string();
+        let _ = std::fs::remove_file(&db);
+        let args = v(&["set-aggregation-class", "SUPERSEDED", "resolved"]);
+        assert!(cli_rule_edit_confirmed(&db, &args, NOW, Some("wrong")).is_err());
+        let g2 = Gateway::open(&db).unwrap();
+        let report = g2.run_aggregation_report(AggregationReportParams::default(), NOW);
+        assert_eq!(report["rule_version"], 1, "{report}");
+        assert_eq!(report["rule"]["classes"]["SUPERSEDED"], "excluded_not_resolved");
+        // Correct phrase: class changes, version bumps, audit-logged.
+        let out = cli_rule_edit_confirmed(&db, &args, NOW, Some("SUPERSEDED resolved")).unwrap();
+        assert!(out.contains("rule_version is now 2"), "{out}");
+        let g3 = Gateway::open(&db).unwrap();
+        let report = g3.run_aggregation_report(AggregationReportParams::default(), NOW);
+        assert_eq!(report["rule_version"], 2, "{report}");
+        assert_eq!(report["rule"]["classes"]["SUPERSEDED"], "resolved");
+        // Invalid status/class are refused without a version bump.
+        let bad = v(&["set-aggregation-class", "NOPE", "resolved"]);
+        assert!(cli_rule_edit_confirmed(&db, &bad, NOW, Some("NOPE resolved")).is_err());
+        let bad = v(&["set-aggregation-class", "OPEN", "done"]);
+        assert!(cli_rule_edit_confirmed(&db, &bad, NOW, Some("OPEN done")).is_err());
+        let report = g3.run_aggregation_report(AggregationReportParams::default(), NOW);
+        assert_eq!(report["rule_version"], 2, "{report}");
+        let _ = std::fs::remove_file(&db);
+    }
 }

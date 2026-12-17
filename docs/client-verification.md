@@ -497,3 +497,32 @@ Muse Code/Claude Code 연결과 실제 별무리 작업 1건의 게이트 경유
 - 상태: 단위 테스트 60개 통과까지만 검증됐다. 사용자 PC
   실클라이언트 재검증은 NOT_VERIFIED이며, 이전 SHA의 PASS를
   승계하지 않는다.
+
+### 0.9.0 집계 규칙 고정 (2026-12-17 구현, 실클라이언트 재검증 NOT_VERIFIED)
+
+과거 이력 전수감사 제안 6순위(패턴 15, 집계 인플레이션). 이로써
+감사 제안 1~6순위가 모두 구현됐다. 도구가 13개에서 14개로
+늘었다(`aggregation_report` 추가). 4.1의 도구 목록 기대값은
+0.9.0부터 14개다.
+
+- 분류 기본값: RESOLVED만 `resolved`, OPEN/BLOCKED/NOT_VERIFIED는
+  `active_unresolved`, SUPERSEDED/REVIEW_ONLY는
+  `excluded_not_resolved`다. OPEN 항목 상태에 SUPERSEDED와
+  REVIEW_ONLY가 추가됐다.
+- `aggregation_report`는 상태별 원수치(`by_status`)와 합계,
+  `rule_version`, 분류 규칙을 함께 반환한다. `gateway_status`의
+  `aggregation`도 같은 규칙으로 센다.
+- 주장 대조: `claimed_resolved` 등을 주면 게이트 집계와 대조하고,
+  다르면 `aggregation_claim_mismatch`로 거부하며 실제 집계를
+  돌려준다. 다른 규칙 버전의 주장도 비교 불가로 거부된다.
+- 규칙 변경은 사용자 CLI 전용이다:
+  `ai-gateway rule-edit set-aggregation-class <STATUS> <class>`
+  (대화형 터미널 + 확인 문구). 변경하면 `rule_version`이 오르고
+  이전 버전 집계와 비교할 수 없다.
+- 재검증 체크: (1) `/mcp`에 도구 14개가 보이는지,
+  (2) `aggregation_report`가 원수치와 규칙 버전을 반환하는지,
+  (3) SUPERSEDED 항목을 해결로 주장한 `claimed_resolved`가
+  거부되는지, (4) 정직한 주장은 통과하는지 확인한다.
+- 상태: 단위 테스트 63개 통과까지만 검증됐다. 사용자 PC
+  실클라이언트 재검증은 NOT_VERIFIED이며, 이전 SHA의 PASS를
+  승계하지 않는다.
