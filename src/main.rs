@@ -33,6 +33,21 @@
 //!   token. A client idempotency key makes a completed execution
 //!   replayable without re-executing.
 //!
+//! Open items (audit proposal 4, pattern 14): an item that stays OPEN
+//! because its deciding evidence lives outside the repository (a
+//! scheduler, a security approval original, a real device) must be
+//! registered with the evidence source location as a required field
+//! (`open_item_register`); a location-less or vague registration is
+//! refused, and every status change must refresh the location
+//! (`open_item_update`). Registered, recently reviewed items do not
+//! block work; an active item unreviewed for 30+ days (or, defensively,
+//! one with no location) forces an explicit acknowledgement at
+//! `session_close`, and closing a GitHub issue that has a registered
+//! active item requires naming where the closing evidence lives, which
+//! then resolves the item. Locations are stored in SQLite and the
+//! audit log; credential-looking locations are refused so secrets are
+//! never registered as "evidence".
+//!
 //! Sessions and tokens are persisted in SQLite (hash only for tokens):
 //! real MCP clients such as Codex spawn a fresh gateway process per
 //! turn, so in-memory state would lose the declared session between
@@ -100,6 +115,17 @@ const DEFAULT_FORBIDDEN_TERMS: &[&str] = &[
 /// so the audit trail stays intact.
 const SESSION_TTL_SECONDS: i64 = 24 * 60 * 60;
 
+/// Open-item statuses (audit proposal 4). OPEN/BLOCKED/NOT_VERIFIED
+/// are active; RESOLVED is terminal. Every registration and every
+/// status change must carry at least one evidence source location.
+const OPEN_ITEM_STATUSES: &[&str] = &["OPEN", "BLOCKED", "NOT_VERIFIED", "RESOLVED"];
+const OPEN_ITEM_ACTIVE_STATUSES: &[&str] = &["OPEN", "BLOCKED", "NOT_VERIFIED"];
+
+/// An active open item not re-reviewed for this long is stale: the
+/// audit's remedy for pattern 14 is forced periodic re-review, so a
+/// stale item needs an explicit acknowledgement at session_close.
+const OPEN_ITEM_STALE_SECONDS: i64 = 30 * 24 * 60 * 60;
+
 const APPROVAL_REQUEST_TTL_SECONDS: i64 = 1800;
 const APPROVED_TTL_SECONDS: i64 = 600;
 
@@ -138,6 +164,53 @@ struct TokenRecord {
     /// True when issuance consumed a user CLI approval. Deletion
     /// commits and issue closure check this again at execution time.
     approved: bool,
+}
+
+/// A registered open item (audit proposal 4): something that stays
+/// OPEN because its deciding evidence lives outside the repository.
+/// evidence_locations is never empty for rows written by this
+/// gateway; the session_close gate still treats an empty list as
+/// unregistered, defensively, for rows from anywhere else.
+#[derive(Debug, Clone)]
+struct OpenItem {
+    item_id: String,
+    owner: Option<String>,
+    repo: Option<String>,
+    title: String,
+    status: String,
+    evidence_locations: Vec<String>,
+    decision_criteria: String,
+    base_sha: String,
+    note: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    last_reviewed_at: i64,
+}
+
+impl OpenItem {
+    fn active(&self) -> bool {
+        OPEN_ITEM_ACTIVE_STATUSES.contains(&self.status.as_str())
+    }
+    fn stale(&self, now: i64) -> bool {
+        self.active() && now - self.last_reviewed_at > OPEN_ITEM_STALE_SECONDS
+    }
+    fn to_json(&self, now: i64) -> serde_json::Value {
+        serde_json::json!({
+            "item_id": self.item_id,
+            "owner": self.owner,
+            "repo": self.repo,
+            "title": self.title,
+            "status": self.status,
+            "evidence_locations": self.evidence_locations,
+            "decision_criteria": self.decision_criteria,
+            "base_sha": self.base_sha,
+            "note": self.note,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "last_reviewed_at": self.last_reviewed_at,
+            "stale": self.stale(now),
+        })
+    }
 }
 
 /// GitHub credential + endpoint, held only by the gateway process
@@ -416,6 +489,17 @@ struct GithubIssueCloseParams {
     /// Optional client idempotency key (see github_commit).
     #[serde(default)]
     idempotency_key: Option<String>,
+    /// Registered open item this closure resolves (audit proposal 4).
+    /// When the issue has a registered active open item (by this id or
+    /// by an issue: evidence location), evidence_location is required
+    /// and the item is marked RESOLVED after a successful close.
+    #[serde(default)]
+    open_item_id: Option<String>,
+    /// Where the closing evidence lives (repo:<path>, url:https://...,
+    /// local:<absolute path>, issue:<owner>/<repo>#<n>). Required when
+    /// a registered active open item matches this issue.
+    #[serde(default)]
+    evidence_location: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -430,6 +514,82 @@ struct SessionCloseParams {
     /// SHA the evidence belongs to; must equal the session base_sha.
     #[serde(default)]
     evidence_sha: Option<String>,
+    /// Acknowledgement of stale (30+ days unreviewed) or location-less
+    /// registered open items; must name an item id and state it is
+    /// recognized. Fresh registered items never block session_close.
+    #[serde(default)]
+    open_items_ack: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+struct OpenItemRegisterParams {
+    /// Confirmed session id.
+    session_id: String,
+    /// Caller-chosen stable id, e.g. ADDR-01F, i09, issue-42.
+    item_id: String,
+    /// What is unresolved, in one line.
+    title: String,
+    /// OPEN (default), BLOCKED, NOT_VERIFIED, or RESOLVED.
+    #[serde(default)]
+    status: Option<String>,
+    /// Where the deciding evidence lives; at least one is required.
+    /// Each entry: repo:<repo-relative path>, url:https://... (or a
+    /// bare https:// URL), local:<absolute path> (or a bare absolute
+    /// path), or issue:<owner>/<repo>#<n> / issue:#<n>. Vague or
+    /// credential-bearing locations are refused.
+    evidence_locations: Vec<String>,
+    /// What would decide/close this item (판정 기준).
+    decision_criteria: String,
+    /// Base SHA the item was judged against; must equal the session's.
+    base_sha: String,
+    /// Repository the item belongs to; defaults to the session's
+    /// declared target, then AI_GATEWAY_CI_REPO, else global.
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
+    /// Optional free-text note.
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+struct OpenItemUpdateParams {
+    /// Confirmed session id.
+    session_id: String,
+    /// Registered item id.
+    item_id: String,
+    /// New status: OPEN, BLOCKED, NOT_VERIFIED, or RESOLVED. Repeating
+    /// the current status with fresh evidence counts as the periodic
+    /// re-review and clears staleness.
+    status: String,
+    /// Fresh evidence source locations; at least one is required on
+    /// every update, including closure. Merged with existing ones.
+    evidence_locations: Vec<String>,
+    /// Base SHA of this judgement; must equal the session's.
+    base_sha: String,
+    /// Optional replacement decision criteria.
+    #[serde(default)]
+    decision_criteria: Option<String>,
+    /// Optional free-text note.
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+struct OpenItemListParams {
+    /// Filter by status (OPEN, BLOCKED, NOT_VERIFIED, RESOLVED).
+    #[serde(default)]
+    status: Option<String>,
+    /// Filter by repository owner.
+    #[serde(default)]
+    owner: Option<String>,
+    /// Filter by repository name.
+    #[serde(default)]
+    repo: Option<String>,
+    /// Include RESOLVED items (default: active items only).
+    #[serde(default)]
+    include_resolved: bool,
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -482,6 +642,97 @@ fn normalize_path(raw: &str) -> Option<String> {
     } else {
         Some(parts.join("/"))
     }
+}
+
+/// Caller-chosen open item id: stable, greppable, no whitespace.
+fn valid_open_item_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Validate and normalize one evidence source location (audit
+/// proposal 4). The point is that a future session can find the
+/// original again, so a location must be mechanically followable:
+/// repo:<repo-relative path>, url:https://... (bare https:// too),
+/// local:<absolute path> (bare absolute too), or
+/// issue:<owner>/<repo>#<n> / issue:#<n>. Anything vaguer ("어딘가",
+/// "문서 참조") is refused, and so is anything credential-looking —
+/// a secret is never an evidence location and must not be stored.
+fn validate_evidence_location(raw: &str) -> Result<String, String> {
+    let loc = raw.trim();
+    let guidance = "evidence location must be repo:<repo-relative path>,                     url:https://..., local:<absolute path>, or                     issue:<owner>/<repo>#<n>";
+    if loc.is_empty() || loc.chars().any(|c| c.is_control()) {
+        return Err(guidance.into());
+    }
+    let lower = loc.to_lowercase();
+    for marker in ["token=", "password=", "passwd=", "secret=", "api_key=",
+                   "apikey=", "authorization:", "bearer "] {
+        if lower.contains(marker) {
+            return Err(
+                "evidence location looks like it carries a credential;                  credentials are never stored as evidence locations"
+                    .into(),
+            );
+        }
+    }
+    if let Some(path) = loc.strip_prefix("repo:") {
+        return normalize_path(path)
+            .map(|p| format!("repo:{p}"))
+            .ok_or_else(|| guidance.into());
+    }
+    let url = loc.strip_prefix("url:").unwrap_or(loc);
+    if let Some(rest) = url.strip_prefix("https://") {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if host.is_empty() || (!host.contains('.') && host != "localhost")
+            || loc.contains(char::is_whitespace)
+        {
+            return Err(guidance.into());
+        }
+        return Ok(format!("url:{url}"));
+    }
+    if let Some(issue) = loc.strip_prefix("issue:") {
+        let valid = match issue.rsplit_once('#') {
+            Some((repo_part, num)) => {
+                num.parse::<i64>().map(|n| n > 0).unwrap_or(false)
+                    && (repo_part.is_empty()
+                        || matches!(repo_part.split_once('/'),
+                            Some((o, r)) if valid_repo_part(o) && valid_repo_part(r)))
+            }
+            None => false,
+        };
+        if valid {
+            return Ok(loc.to_string());
+        }
+        return Err(guidance.into());
+    }
+    let local = loc.strip_prefix("local:").unwrap_or(loc);
+    let windows_abs = local.len() > 2
+        && local.as_bytes()[0].is_ascii_alphabetic()
+        && local.as_bytes()[1] == b':'
+        && matches!(local.as_bytes()[2], b'\\' | b'/');
+    if (local.starts_with('/') && local.len() > 1) || windows_abs {
+        return Ok(format!("local:{local}"));
+    }
+    Err(guidance.into())
+}
+
+/// Validate a non-empty location list, deduplicated, order kept.
+fn validate_evidence_locations(raw: &[String]) -> Result<Vec<String>, String> {
+    if raw.is_empty() {
+        return Err(
+            "at least one evidence source location is required; an OPEN              item without a registered evidence location is exactly the              pattern this gate exists to prevent"
+                .into(),
+        );
+    }
+    let mut out: Vec<String> = Vec::new();
+    for entry in raw {
+        let normalized = validate_evidence_location(entry)?;
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
 }
 
 /// True if `path` equals `scope` or lives under it. A trailing `/**` or
@@ -1069,6 +1320,95 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// Reject with extra fields merged into the response (the caller
+    /// needs e.g. the stale item ids to acknowledge them), audit-logged
+    /// fail-closed like every other verdict.
+    fn reject_with_extra(
+        &self,
+        now: i64,
+        event: &str,
+        session_id: &str,
+        action: &str,
+        code: &str,
+        reason: &str,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut detail = extra.clone();
+        if let Some(o) = detail.as_object_mut() {
+            o.insert("code".into(), serde_json::json!(code));
+        }
+        match self.audit(now, Some(session_id), event, Some(action), "REJECTED", reason, None, &detail) {
+            Ok(()) => {
+                let mut out = serde_json::json!({
+                    "verdict": "REJECTED", "code": code, "reason": reason,
+                    "token_burned": false,
+                });
+                if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
+                    for (k, v) in e {
+                        o.insert(k.clone(), v.clone());
+                    }
+                }
+                out
+            }
+            Err(_) => Self::audit_unavailable(),
+        }
+    }
+
+    fn load_open_item(&self, item_id: &str) -> Result<Option<OpenItem>, String> {
+        self.db
+            .query_row(
+                "SELECT item_id, owner, repo, title, status, evidence_locations,
+                        decision_criteria, base_sha, note, created_at,
+                        updated_at, last_reviewed_at
+                 FROM open_items WHERE item_id = ?1",
+                params![item_id],
+                open_item_row,
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other.to_string()),
+            })
+    }
+
+    /// All registered items, oldest review first (stalest on top).
+    fn load_open_items(&self) -> Result<Vec<OpenItem>, String> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT item_id, owner, repo, title, status, evidence_locations,
+                        decision_criteria, base_sha, note, created_at,
+                        updated_at, last_reviewed_at
+                 FROM open_items ORDER BY last_reviewed_at ASC, item_id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], open_item_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn open_item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenItem> {
+    Ok(OpenItem {
+        item_id: r.get(0)?,
+        owner: r.get(1)?,
+        repo: r.get(2)?,
+        title: r.get(3)?,
+        status: r.get(4)?,
+        evidence_locations: serde_json::from_str(&r.get::<_, String>(5)?)
+            .unwrap_or_default(),
+        decision_criteria: r.get(6)?,
+        base_sha: r.get(7)?,
+        note: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+        last_reviewed_at: r.get(11)?,
+    })
+}
+
 /// Open (creating if needed) the gateway database with the full schema.
 /// Shared by the MCP server and the user-only CLI, which may run while
 /// the server is up — hence WAL + busy timeout.
@@ -1108,6 +1448,12 @@ fn open_db(db_path: &str) -> anyhow::Result<Connection> {
             branch TEXT, tree_sha TEXT, checked_at INTEGER,
             orphan_paths TEXT, result_json TEXT,
             acked_orphan_hash TEXT, acked_at INTEGER);
+         CREATE TABLE IF NOT EXISTS open_items (
+            item_id TEXT PRIMARY KEY, owner TEXT, repo TEXT, title TEXT,
+            status TEXT, evidence_locations TEXT, decision_criteria TEXT,
+            base_sha TEXT, note TEXT, registered_by_session TEXT,
+            created_at INTEGER, updated_at INTEGER,
+            last_reviewed_at INTEGER);
          CREATE TABLE IF NOT EXISTS github_executions (
             idempotency_key TEXT PRIMARY KEY, session_id TEXT, action TEXT,
             payload_hash TEXT, status TEXT, result_json TEXT,
@@ -1139,6 +1485,8 @@ fn open_db(db_path: &str) -> anyhow::Result<Connection> {
             name TEXT PRIMARY KEY, value INTEGER NOT NULL);
          CREATE UNIQUE INDEX IF NOT EXISTS idx_tokens_token_hash ON tokens(token_hash);
          CREATE INDEX IF NOT EXISTS idx_tokens_session ON tokens(session_id);
+         CREATE INDEX IF NOT EXISTS idx_open_items_target
+            ON open_items(owner, repo, status);
          CREATE INDEX IF NOT EXISTS idx_entrypoint_audits_target
             ON entrypoint_audits(owner, repo, branch, checked_at);
          INSERT OR IGNORE INTO gateway_counters (name, value) VALUES ('session', 0), ('token', 0);
@@ -1202,6 +1550,20 @@ impl Gateway {
             .db
             .query_row("SELECT COUNT(*) FROM rules WHERE enabled = 1", [], |r| r.get(0))
             .unwrap_or(-1);
+        let open_items_active = count(
+            "SELECT COUNT(*) FROM open_items
+             WHERE status IN ('OPEN', 'BLOCKED', 'NOT_VERIFIED')",
+        );
+        let open_items_stale = inner
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM open_items
+                 WHERE status IN ('OPEN', 'BLOCKED', 'NOT_VERIFIED')
+                   AND last_reviewed_at < ?1",
+                params![now_unix() - OPEN_ITEM_STALE_SECONDS],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(-1);
         let approvals_pending: i64 = inner
             .db
             .query_row(
@@ -1216,6 +1578,7 @@ impl Gateway {
             "milestone": "M3",
             "tools": ["gateway_status", "session_declare", "instruction_confirm",
                       "token_request", "token_consume", "check_entrypoint_audit",
+                      "open_item_register", "open_item_update", "open_item_list",
                       "github_commit", "github_issue_comment", "github_issue_close",
                       "session_close"],
             "github_write_proxy": {
@@ -1241,6 +1604,14 @@ impl Gateway {
                 "purpose": "find test/check files no CI or script entrypoint reaches (orphan checks)",
                 "periodic": "commit token requests refresh the audit when the cached result is older than 7 days; orphan candidates then need orphan_check_ack naming one orphan path (remembered for the same orphan set)",
                 "lookup_failure_policy": "warn-only: an unavailable audit does not block commit tokens (unlike the CI status check), but the warning is returned and audit-logged",
+            },
+            "open_items": {
+                "tools": ["open_item_register", "open_item_update", "open_item_list"],
+                "rule": "registration and every status change require at least one evidence source location (repo:<path>, url:https://..., local:<absolute path>, issue:<owner>/<repo>#<n>); vague or credential-bearing locations are refused",
+                "periodic_review": "an active item unreviewed for 30+ days is stale and needs open_items_ack naming it at session_close; fresh registered items never block work",
+                "issue_close_link": "closing an issue with a registered active open item requires evidence_location and resolves the item on success",
+                "active": open_items_active,
+                "stale": open_items_stale,
             },
             "approval_required_actions": APPROVAL_REQUIRED_ACTIONS,
             "approval_channel": "local CLI only (ai-gateway approve <approval_id>); no MCP approve tool",
@@ -3802,11 +4173,84 @@ impl Gateway {
                 serde_json::json!({"evidence": inherited}),
             );
         }
+        // Open-item link (audit proposal 4): if this issue has a
+        // registered active open item, closing must name where the
+        // closing evidence lives, and a successful close resolves the
+        // item with that location. Decided before the token burn, so
+        // a refusal here keeps the token.
+        let evidence_location = match &p.evidence_location {
+            Some(raw) if !raw.trim().is_empty() => {
+                match validate_evidence_location(raw) {
+                    Ok(v) => Some(v),
+                    Err(reason) => {
+                        return inner.reject_with_extra(
+                            now, event, &p.session_id, "issue_close",
+                            "evidence_location_required", &reason,
+                            serde_json::json!({
+                                "owner": p.owner, "repo": p.repo,
+                                "issue_number": p.issue_number,
+                            }),
+                        );
+                    }
+                }
+            }
+            _ => None,
+        };
+        let matched_open_item: Option<OpenItem> = {
+            let items = match inner.load_open_items() {
+                Ok(v) => v,
+                Err(_) => return Inner::audit_unavailable(),
+            };
+            if let Some(id) = &p.open_item_id {
+                match items.iter().find(|i| &i.item_id == id) {
+                    Some(item) if item.active() => Some(item.clone()),
+                    Some(_) => None,
+                    None => {
+                        return inner.reject_with_extra(
+                            now, event, &p.session_id, "issue_close",
+                            "unknown_open_item",
+                            "open_item_id is not registered; register it with                              open_item_register first",
+                            serde_json::json!({"open_item_id": id}),
+                        );
+                    }
+                }
+            } else {
+                let full = format!("issue:{}/{}#{}", p.owner, p.repo, p.issue_number);
+                let short = format!("issue:#{}", p.issue_number);
+                items
+                    .iter()
+                    .find(|item| {
+                        item.active()
+                            && item.evidence_locations.iter().any(|loc| {
+                                loc == &full
+                                    || (loc == &short
+                                        && item.owner.as_deref() == Some(p.owner.as_str())
+                                        && item.repo.as_deref() == Some(p.repo.as_str()))
+                            })
+                    })
+                    .cloned()
+            }
+        };
+        if let Some(item) = &matched_open_item {
+            if evidence_location.is_none() {
+                return inner.reject_with_extra(
+                    now, event, &p.session_id, "issue_close",
+                    "open_item_evidence_required",
+                    "this issue has a registered active open item; name where                      the closing evidence lives in evidence_location so the                      item can be resolved with its evidence source registered",
+                    serde_json::json!({
+                        "open_item_id": item.item_id,
+                        "item": item.to_json(now),
+                    }),
+                );
+            }
+        }
         let payload_hash = sha256_hex(
             serde_json::json!({
                 "owner": p.owner, "repo": p.repo, "issue_number": p.issue_number,
                 "evidence_hash": sha256_hex(evidence.as_bytes()),
                 "evidence_sha": p.evidence_sha, "base_sha": p.base_sha,
+                "open_item_id": matched_open_item.as_ref().map(|i| i.item_id.clone()),
+                "evidence_location": evidence_location,
             })
             .to_string()
             .as_bytes(),
@@ -3929,7 +4373,53 @@ impl Gateway {
         ) {
             Ok(v) => {
                 let issue_url = v["html_url"].as_str().unwrap_or("").to_string();
+                // Resolve the registered open item with the closing
+                // evidence location. The issue is already closed, so a
+                // DB failure here is reported, not hidden.
+                let mut open_item_resolved: Option<String> = None;
+                let mut open_item_update_failed = false;
+                if let (Some(item), Some(loc)) = (&matched_open_item, &evidence_location) {
+                    let mut locations = item.evidence_locations.clone();
+                    if !locations.contains(loc) {
+                        locations.push(loc.clone());
+                    }
+                    let updated = inner.db.execute(
+                        "UPDATE open_items SET status = 'RESOLVED',
+                                evidence_locations = ?1, base_sha = ?2,
+                                updated_at = ?3, last_reviewed_at = ?3
+                         WHERE item_id = ?4",
+                        params![
+                            serde_json::json!(locations).to_string(),
+                            p.base_sha, now, item.item_id
+                        ],
+                    );
+                    match updated {
+                        Ok(_) => {
+                            open_item_resolved = Some(item.item_id.clone());
+                            if inner.audit(
+                                now, Some(&p.session_id), "open_item_update",
+                                Some("issue_close"), "UPDATED", "", None,
+                                &serde_json::json!({
+                                    "item_id": item.item_id,
+                                    "from_status": item.status,
+                                    "to_status": "RESOLVED",
+                                    "evidence_locations": locations,
+                                    "via": "github_issue_close",
+                                }),
+                            ).is_err() {
+                                open_item_update_failed = true;
+                            }
+                        }
+                        Err(_) => open_item_update_failed = true,
+                    }
+                }
                 let mut d = detail.clone();
+                if let Some(o) = d.as_object_mut() {
+                    o.insert("open_item_resolved".into(),
+                             serde_json::json!(open_item_resolved));
+                    o.insert("evidence_location".into(),
+                             serde_json::json!(evidence_location));
+                }
                 if let Some(o) = d.as_object_mut() {
                     o.insert("comment_url".into(), serde_json::json!(comment_url));
                     o.insert("issue_url".into(), serde_json::json!(issue_url));
@@ -3942,6 +4432,8 @@ impl Gateway {
                         "owner": p.owner, "repo": p.repo, "issue_number": p.issue_number,
                         "evidence_sha": p.evidence_sha,
                         "comment_url": comment_url, "issue_url": issue_url,
+                        "open_item_resolved": open_item_resolved,
+                        "open_item_update_failed": open_item_update_failed,
                     }),
                     d,
                 )
@@ -3966,6 +4458,237 @@ impl Gateway {
                 )
             }
         }
+    }
+
+    /// Register an open item with its evidence source location(s)
+    /// (audit proposal 4). The location is a required field, not a
+    /// courtesy: without it the item cannot be decided, migrated, or
+    /// closed later — that is pattern 14.
+    fn register_open_item(&self, p: OpenItemRegisterParams, now: i64) -> serde_json::Value {
+        let event = "open_item_register";
+        let inner = self.inner.lock().unwrap();
+        let session = match inner.session_gate(now, event, &p.session_id, "open_item_register") {
+            Ok(s) => s,
+            Err(v) => return v,
+        };
+        let reject = |code: &str, reason: &str| {
+            inner.reject_with_extra(
+                now, event, &p.session_id, "open_item_register", code, reason,
+                serde_json::json!({"item_id": p.item_id}),
+            )
+        };
+        if !valid_open_item_id(&p.item_id) {
+            return reject("invalid_item_id",
+                "item_id must be 1-64 chars of [A-Za-z0-9._-], e.g. ADDR-01F");
+        }
+        let status = p.status.clone().unwrap_or_else(|| "OPEN".into());
+        if !OPEN_ITEM_STATUSES.contains(&status.as_str()) {
+            return reject("invalid_status",
+                "status must be OPEN, BLOCKED, NOT_VERIFIED, or RESOLVED");
+        }
+        if p.title.trim().is_empty() || p.decision_criteria.trim().is_empty() {
+            return reject("open_item_incomplete",
+                "title and decision_criteria (what would decide this item) are required");
+        }
+        if p.base_sha != session.base_sha {
+            return reject("base_sha_mismatch",
+                "base_sha must equal the session's declared base SHA");
+        }
+        let locations = match validate_evidence_locations(&p.evidence_locations) {
+            Ok(v) => v,
+            Err(reason) => return reject("evidence_location_required", &reason),
+        };
+        // Target: explicit params > session declaration > env default
+        // > global (null). A half-given target is a caller error.
+        let (owner, repo) = match (&p.owner, &p.repo) {
+            (Some(o), Some(r)) => {
+                if !valid_repo_part(o) || !valid_repo_part(r) {
+                    return reject("invalid_target", "owner/repo contain invalid characters");
+                }
+                (Some(o.clone()), Some(r.clone()))
+            }
+            (None, None) => match (&session.ci_owner, &session.ci_repo) {
+                (Some(o), Some(r)) => (Some(o.clone()), Some(r.clone())),
+                _ => match &inner.github.ci_target {
+                    Some((o, r, _)) => (Some(o.clone()), Some(r.clone())),
+                    None => (None, None),
+                },
+            },
+            _ => return reject("invalid_target", "owner and repo must be given together"),
+        };
+        match inner.load_open_item(&p.item_id) {
+            Ok(Some(_)) => {
+                return reject("open_item_exists",
+                    "item_id is already registered; use open_item_update");
+            }
+            Ok(None) => {}
+            Err(_) => return Inner::audit_unavailable(),
+        }
+        let stored = (|| -> Result<(), String> {
+            inner.tx_begin()?;
+            inner.db.execute(
+                "INSERT INTO open_items
+                    (item_id, owner, repo, title, status, evidence_locations,
+                     decision_criteria, base_sha, note, registered_by_session,
+                     created_at, updated_at, last_reviewed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?11)",
+                params![
+                    p.item_id, owner, repo, p.title.trim(), status,
+                    serde_json::json!(locations).to_string(),
+                    p.decision_criteria.trim(), p.base_sha, p.note,
+                    p.session_id, now
+                ],
+            ).map_err(|e| e.to_string())?;
+            inner.audit(
+                now, Some(&p.session_id), event, Some("open_item_register"),
+                "REGISTERED", "", None,
+                &serde_json::json!({
+                    "item_id": p.item_id, "owner": owner, "repo": repo,
+                    "status": status, "evidence_locations": locations,
+                    "base_sha": p.base_sha,
+                }),
+            )?;
+            inner.tx_commit()
+        })();
+        match stored {
+            Ok(()) => {}
+            Err(_) => {
+                inner.tx_rollback();
+                return Inner::audit_unavailable();
+            }
+        }
+        match inner.load_open_item(&p.item_id) {
+            Ok(Some(item)) => serde_json::json!({
+                "verdict": "REGISTERED",
+                "item": item.to_json(now),
+            }),
+            _ => Inner::audit_unavailable(),
+        }
+    }
+
+    /// Change an open item's status. Every update — closure included —
+    /// must refresh the evidence source location, so the registered
+    /// location can never silently rot while the status moves.
+    /// Repeating the current status with fresh evidence is the
+    /// periodic re-review and clears staleness.
+    fn update_open_item(&self, p: OpenItemUpdateParams, now: i64) -> serde_json::Value {
+        let event = "open_item_update";
+        let inner = self.inner.lock().unwrap();
+        let session = match inner.session_gate(now, event, &p.session_id, "open_item_update") {
+            Ok(s) => s,
+            Err(v) => return v,
+        };
+        let reject = |code: &str, reason: &str| {
+            inner.reject_with_extra(
+                now, event, &p.session_id, "open_item_update", code, reason,
+                serde_json::json!({"item_id": p.item_id}),
+            )
+        };
+        if !OPEN_ITEM_STATUSES.contains(&p.status.as_str()) {
+            return reject("invalid_status",
+                "status must be OPEN, BLOCKED, NOT_VERIFIED, or RESOLVED");
+        }
+        if p.base_sha != session.base_sha {
+            return reject("base_sha_mismatch",
+                "base_sha must equal the session's declared base SHA");
+        }
+        let fresh = match validate_evidence_locations(&p.evidence_locations) {
+            Ok(v) => v,
+            Err(reason) => return reject("evidence_location_required", &reason),
+        };
+        let item = match inner.load_open_item(&p.item_id) {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                return reject("unknown_open_item",
+                    "item_id is not registered; register it with open_item_register first");
+            }
+            Err(_) => return Inner::audit_unavailable(),
+        };
+        let mut locations = item.evidence_locations.clone();
+        for loc in &fresh {
+            if !locations.contains(loc) {
+                locations.push(loc.clone());
+            }
+        }
+        let criteria = p
+            .decision_criteria
+            .as_deref()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .unwrap_or(&item.decision_criteria)
+            .to_string();
+        let stored = (|| -> Result<(), String> {
+            inner.tx_begin()?;
+            inner.db.execute(
+                "UPDATE open_items SET status = ?1, evidence_locations = ?2,
+                        decision_criteria = ?3, base_sha = ?4,
+                        note = COALESCE(?5, note), updated_at = ?6,
+                        last_reviewed_at = ?6
+                 WHERE item_id = ?7",
+                params![
+                    p.status, serde_json::json!(locations).to_string(),
+                    criteria, p.base_sha, p.note, now, p.item_id
+                ],
+            ).map_err(|e| e.to_string())?;
+            inner.audit(
+                now, Some(&p.session_id), event, Some("open_item_update"),
+                "UPDATED", "", None,
+                &serde_json::json!({
+                    "item_id": p.item_id,
+                    "from_status": item.status, "to_status": p.status,
+                    "evidence_locations": locations,
+                    "base_sha": p.base_sha,
+                }),
+            )?;
+            inner.tx_commit()
+        })();
+        match stored {
+            Ok(()) => {}
+            Err(_) => {
+                inner.tx_rollback();
+                return Inner::audit_unavailable();
+            }
+        }
+        match inner.load_open_item(&p.item_id) {
+            Ok(Some(item)) => serde_json::json!({
+                "verdict": "UPDATED",
+                "item": item.to_json(now),
+            }),
+            _ => Inner::audit_unavailable(),
+        }
+    }
+
+    /// List registered open items, stalest first. Read-only; not
+    /// audit-logged (like gateway_status).
+    fn list_open_items(&self, p: OpenItemListParams, now: i64) -> serde_json::Value {
+        let inner = self.inner.lock().unwrap();
+        if let Some(status) = &p.status {
+            if !OPEN_ITEM_STATUSES.contains(&status.as_str()) {
+                return serde_json::json!({
+                    "verdict": "REJECTED", "code": "invalid_status",
+                    "reason": "status must be OPEN, BLOCKED, NOT_VERIFIED, or RESOLVED",
+                });
+            }
+        }
+        let items = match inner.load_open_items() {
+            Ok(v) => v,
+            Err(_) => return Inner::audit_unavailable(),
+        };
+        let filtered: Vec<&OpenItem> = items
+            .iter()
+            .filter(|item| match &p.status {
+                Some(status) => &item.status == status,
+                None => p.include_resolved || item.active(),
+            })
+            .filter(|item| p.owner.as_ref().map(|o| item.owner.as_ref() == Some(o)).unwrap_or(true))
+            .filter(|item| p.repo.as_ref().map(|r| item.repo.as_ref() == Some(r)).unwrap_or(true))
+            .collect();
+        serde_json::json!({
+            "verdict": "LISTED",
+            "count": filtered.len(),
+            "stale_count": filtered.iter().filter(|i| i.stale(now)).count(),
+            "items": filtered.iter().map(|i| i.to_json(now)).collect::<Vec<_>>(),
+        })
     }
 
     fn exec_session_close(&self, p: SessionCloseParams, now: i64) -> serde_json::Value {
@@ -3997,6 +4720,64 @@ impl Gateway {
                 "summary/evidence cites a PASS from a previous commit or another SHA",
                 None, serde_json::json!({"evidence": inherited}),
             );
+        }
+        // Open-item periodic re-review (audit proposal 4): a fresh,
+        // location-registered item never blocks closing — registering
+        // is the desired state. But an active item unreviewed for 30+
+        // days (or, defensively, one with no location at all) must be
+        // explicitly acknowledged, so it cannot silently rot across
+        // sessions. Scope: items for this session's repository plus
+        // global items; with no declared target, all active items.
+        {
+            let items = match inner.load_open_items() {
+                Ok(v) => v,
+                Err(_) => return Inner::audit_unavailable(),
+            };
+            let needs_review: Vec<&OpenItem> = items
+                .iter()
+                .filter(|item| item.active())
+                .filter(|item| match (&session.ci_owner, &session.ci_repo) {
+                    (Some(o), Some(r)) => {
+                        item.owner.is_none()
+                            || (item.owner.as_ref() == Some(o)
+                                && item.repo.as_ref() == Some(r))
+                    }
+                    _ => true,
+                })
+                .filter(|item| item.stale(now) || item.evidence_locations.is_empty())
+                .collect();
+            if !needs_review.is_empty() {
+                let ack = p.open_items_ack.clone().unwrap_or_default();
+                let ack_lower = ack.to_lowercase();
+                let names_item = needs_review
+                    .iter()
+                    .any(|item| ack_lower.contains(&item.item_id.to_lowercase()));
+                if !(names_item && ack_recognizes(&ack)) {
+                    let ids: Vec<&str> =
+                        needs_review.iter().map(|i| i.item_id.as_str()).collect();
+                    return inner.reject_with_extra(
+                        now, event, &p.session_id, "session_close",
+                        "open_items_unacknowledged",
+                        "registered open items are stale (30+ days unreviewed) or                          missing an evidence location; re-review them with                          open_item_update, or acknowledge by naming an item id                          in open_items_ack",
+                        serde_json::json!({
+                            "open_items_needing_review": ids,
+                            "items": needs_review.iter()
+                                .map(|i| i.to_json(now)).collect::<Vec<_>>(),
+                        }),
+                    );
+                }
+                if inner.audit(
+                    now, Some(&p.session_id), event, Some("session_close"),
+                    "ACKNOWLEDGED", "", None,
+                    &serde_json::json!({
+                        "open_items_needing_review":
+                            needs_review.iter().map(|i| i.item_id.clone())
+                                .collect::<Vec<_>>(),
+                    }),
+                ).is_err() {
+                    return Inner::audit_unavailable();
+                }
+            }
         }
         // Evidence rows, audit row, and the CLOSED transition commit
         // together; the conditional UPDATE keeps a concurrent close
@@ -4083,6 +4864,21 @@ impl Gateway {
         self.run_entrypoint_audit(p, now_unix()).to_string()
     }
 
+    #[tool(description = "Register an open item (something unresolved because its deciding evidence lives outside the repository) with its evidence source location as a required field. evidence_locations needs at least one mechanically followable entry: repo:<repo-relative path>, url:https://..., local:<absolute path>, or issue:<owner>/<repo>#<n>. Location-less, vague, or credential-bearing registrations are refused. Requires a confirmed session; base_sha must equal the session's.")]
+    fn open_item_register(&self, Parameters(p): Parameters<OpenItemRegisterParams>) -> String {
+        self.register_open_item(p, now_unix()).to_string()
+    }
+
+    #[tool(description = "Change a registered open item's status (OPEN, BLOCKED, NOT_VERIFIED, RESOLVED). Every update, closure included, must refresh evidence_locations with at least one followable location; locations merge with existing ones. Repeating the current status with fresh evidence is the periodic re-review and clears staleness.")]
+    fn open_item_update(&self, Parameters(p): Parameters<OpenItemUpdateParams>) -> String {
+        self.update_open_item(p, now_unix()).to_string()
+    }
+
+    #[tool(description = "List registered open items, stalest first, with evidence locations and a stale flag (active and unreviewed for 30+ days). Defaults to active items; filter by status/owner/repo or include_resolved. Read-only.")]
+    fn open_item_list(&self, Parameters(p): Parameters<OpenItemListParams>) -> String {
+        self.list_open_items(p, now_unix()).to_string()
+    }
+
     #[tool(description = "Proxy a GitHub commit through the gateway: consumes a commit token, re-runs the hard pre-checks on the execution payload, verifies the remote branch HEAD still equals base_sha, then creates blobs/tree/commit and moves the ref via the GitHub API using the gateway-held credential. Deletion commits need a token issued with user approval. Refusals before the write do not burn the token; an API failure after the burn leaves it burned. Optional idempotency_key replays a completed execution.")]
     fn github_commit(&self, Parameters(p): Parameters<GithubCommitParams>) -> String {
         self.exec_github_commit(p, now_unix()).to_string()
@@ -4093,12 +4889,12 @@ impl Gateway {
         self.exec_github_issue_comment(p, now_unix()).to_string()
     }
 
-    #[tool(description = "Proxy a GitHub issue closure through the gateway: consumes an issue_close token (issuance required user approval), requires evidence bound to base_sha (evidence_sha == base_sha; closing without evidence is refused), posts the evidence as a comment, then closes the issue. Optional idempotency_key replays a completed execution.")]
+    #[tool(description = "Proxy a GitHub issue closure through the gateway: consumes an issue_close token (issuance required user approval), requires evidence bound to base_sha (evidence_sha == base_sha; closing without evidence is refused), posts the evidence as a comment, then closes the issue. If the issue has a registered active open item, evidence_location (where the closing evidence lives) is also required and the item is resolved on success. Optional idempotency_key replays a completed execution.")]
     fn github_issue_close(&self, Parameters(p): Parameters<GithubIssueCloseParams>) -> String {
         self.exec_github_issue_close(p, now_unix()).to_string()
     }
 
-    #[tool(description = "Close a confirmed session with a summary and evidence_refs bound to the session base SHA (evidence_sha must equal base_sha). Evidence is stored in the gateway database; a closed session can no longer request tokens.")]
+    #[tool(description = "Close a confirmed session with a summary and evidence_refs bound to the session base SHA (evidence_sha must equal base_sha). Evidence is stored in the gateway database; a closed session can no longer request tokens. Stale (30+ days unreviewed) registered open items must be re-reviewed via open_item_update or acknowledged in open_items_ack naming an item id; fresh registered items never block closing.")]
     fn session_close(&self, Parameters(p): Parameters<SessionCloseParams>) -> String {
         self.exec_session_close(p, now_unix()).to_string()
     }
@@ -5495,6 +6291,7 @@ mod tests {
                     evidence_sha: evidence_sha.map(|e| e.to_string()),
                     base_sha: SHA.into(),
                     idempotency_key: Some("close-42".into()),
+                    ..Default::default()
                 },
                 NOW,
             )
@@ -5695,6 +6492,7 @@ mod tests {
                 summary: "작업 완료".into(),
                 evidence_refs: vec![],
                 evidence_sha: Some(SHA.into()),
+                ..Default::default()
             },
             NOW,
         );
@@ -5705,6 +6503,7 @@ mod tests {
                 summary: "작업 완료".into(),
                 evidence_refs: vec!["cargo test PASS".into()],
                 evidence_sha: Some("331c901b3d0b212af001e558faeea57c26cb8ade".into()),
+                ..Default::default()
             },
             NOW,
         );
@@ -5715,6 +6514,7 @@ mod tests {
                 summary: "작업 완료".into(),
                 evidence_refs: vec![format!("cargo test PASS on {SHA}")],
                 evidence_sha: Some(SHA.into()),
+                ..Default::default()
             },
             NOW,
         );
@@ -6486,4 +7286,265 @@ mod tests {
             "ThunderstrikerAsterism/7f3c9a82e6d14b50@main"
         );
     }
+    // ---- Open items: evidence source location registration
+    // (audit proposal 4, pattern 14) ----
+
+    fn register_params(session: &str, item_id: &str, locations: Vec<&str>) -> OpenItemRegisterParams {
+        OpenItemRegisterParams {
+            session_id: session.into(),
+            item_id: item_id.into(),
+            title: "정기 수집 관측".into(),
+            status: None,
+            evidence_locations: locations.iter().map(|s| s.to_string()).collect(),
+            decision_criteria: "외부 스케줄러 실행 기록 확인".into(),
+            base_sha: SHA.into(),
+            owner: Some("ThunderstrikerAsterism".into()),
+            repo: Some("ai-gateway".into()),
+            note: None,
+        }
+    }
+
+    #[test]
+    fn open_item_registration_requires_followable_evidence_location() {
+        let g = gateway();
+        let id = confirmed(&g);
+        // No location at all: the exact pattern-14 failure.
+        let v = g.register_open_item(register_params(&id, "ADDR-01F", vec![]), NOW);
+        assert_eq!(v["code"], "evidence_location_required", "{v}");
+        // Vague locations a future session cannot follow.
+        for vague in ["어딘가", "문서 참조", "repo:", "repo:../escape", "https://nodot", "issue:42"] {
+            let v = g.register_open_item(register_params(&id, "ADDR-01F", vec![vague]), NOW);
+            assert_eq!(v["code"], "evidence_location_required", "{vague}: {v}");
+        }
+        // Credential-bearing locations are never stored.
+        let v = g.register_open_item(
+            register_params(&id, "ADDR-01F", vec!["url:https://example.com/x?token=abc"]),
+            NOW,
+        );
+        assert_eq!(v["code"], "evidence_location_required", "{v}");
+        // Nothing was registered by the refusals.
+        let v = g.list_open_items(OpenItemListParams::default(), NOW);
+        assert_eq!(v["count"], 0, "{v}");
+        assert_eq!(audit_count(&g, "open_item_register", "REJECTED"), 8);
+    }
+
+    #[test]
+    fn open_item_register_and_list_round_trip() {
+        let g = gateway();
+        let id = confirmed(&g);
+        let v = g.register_open_item(
+            register_params(&id, "ADDR-01F", vec![
+                "repo:docs/address-sync.md",
+                "https://example.com/scheduler/runs",
+                "local:C:\\Users\\kine0\\scheduler.log",
+                "issue:ThunderstrikerAsterism/ai-gateway#42",
+            ]),
+            NOW,
+        );
+        assert_eq!(v["verdict"], "REGISTERED", "{v}");
+        assert_eq!(v["item"]["status"], "OPEN");
+        assert_eq!(v["item"]["stale"], false);
+        let locs = v["item"]["evidence_locations"].as_array().unwrap();
+        assert_eq!(locs.len(), 4, "{v}");
+        assert!(locs.iter().any(|l| l == "url:https://example.com/scheduler/runs"));
+        // Duplicate registration is refused; update is the path.
+        let v = g.register_open_item(
+            register_params(&id, "ADDR-01F", vec!["repo:docs/x.md"]), NOW);
+        assert_eq!(v["code"], "open_item_exists", "{v}");
+        let v = g.list_open_items(OpenItemListParams::default(), NOW);
+        assert_eq!(v["count"], 1, "{v}");
+        assert_eq!(v["stale_count"], 0);
+        let status = g.status();
+        assert_eq!(status["open_items"]["active"], 1, "{status}");
+        assert_eq!(status["tools"].as_array().unwrap().len(), 13);
+    }
+
+    #[test]
+    fn open_item_update_requires_evidence_refresh() {
+        let g = gateway();
+        let id = confirmed(&g);
+        let v = g.register_open_item(
+            register_params(&id, "i09", vec!["local:/home/user/security-approval.pdf"]),
+            NOW,
+        );
+        assert_eq!(v["verdict"], "REGISTERED", "{v}");
+        // Status change without fresh evidence location: refused.
+        let v = g.update_open_item(
+            OpenItemUpdateParams {
+                session_id: id.clone(), item_id: "i09".into(),
+                status: "RESOLVED".into(), evidence_locations: vec![],
+                base_sha: SHA.into(), ..Default::default()
+            },
+            NOW,
+        );
+        assert_eq!(v["code"], "evidence_location_required", "{v}");
+        // Unknown item: refused.
+        let v = g.update_open_item(
+            OpenItemUpdateParams {
+                session_id: id.clone(), item_id: "nope".into(),
+                status: "OPEN".into(),
+                evidence_locations: vec!["repo:docs/x.md".into()],
+                base_sha: SHA.into(), ..Default::default()
+            },
+            NOW,
+        );
+        assert_eq!(v["code"], "unknown_open_item", "{v}");
+        // With a fresh location the update lands and locations merge.
+        let v = g.update_open_item(
+            OpenItemUpdateParams {
+                session_id: id.clone(), item_id: "i09".into(),
+                status: "BLOCKED".into(),
+                evidence_locations: vec!["repo:docs/security-v0.8.0-release-gate.md".into()],
+                base_sha: SHA.into(), ..Default::default()
+            },
+            NOW + 60,
+        );
+        assert_eq!(v["verdict"], "UPDATED", "{v}");
+        assert_eq!(v["item"]["status"], "BLOCKED");
+        assert_eq!(v["item"]["evidence_locations"].as_array().unwrap().len(), 2);
+        assert_eq!(v["item"]["last_reviewed_at"], NOW + 60);
+    }
+
+    #[test]
+    fn session_close_gates_only_stale_open_items() {
+        let g = gateway();
+        let id = confirmed(&g);
+        let v = g.register_open_item(
+            register_params(&id, "ADDR-01F", vec!["repo:docs/address-sync.md"]),
+            NOW,
+        );
+        assert_eq!(v["verdict"], "REGISTERED", "{v}");
+        // Fresh registered item: closing is not blocked.
+        let v = g.exec_session_close(
+            SessionCloseParams {
+                session_id: id.clone(),
+                summary: "작업 완료".into(),
+                evidence_refs: vec![format!("cargo test PASS on {SHA}")],
+                evidence_sha: Some(SHA.into()),
+                ..Default::default()
+            },
+            NOW,
+        );
+        assert_eq!(v["verdict"], "CLOSED", "{v}");
+        // 31 days later the item is stale: a new session cannot close
+        // without re-review or an acknowledgement naming the item.
+        let later = NOW + 31 * 24 * 60 * 60;
+        let v = g.list_open_items(OpenItemListParams::default(), later);
+        assert_eq!(v["stale_count"], 1, "{v}");
+        let declared = g.declare(
+            SessionDeclareParams {
+                goal: "later".into(),
+                scope_paths: vec!["src".into()],
+                forbidden: vec![],
+                base_sha: SHA.into(),
+                ..Default::default()
+            },
+            later,
+        );
+        let id2 = declared["session_id"].as_str().unwrap().to_string();
+        let v = g.confirm(
+            InstructionConfirmParams {
+                session_id: id2.clone(),
+                restated_constraints: "승인 없는 폐기 금지, 증거는 SHA에 묶는다".into(),
+            },
+            later,
+        );
+        assert_eq!(v["verdict"], "CONFIRMED", "{v}");
+        let close = |ack: Option<&str>| {
+            g.exec_session_close(
+                SessionCloseParams {
+                    session_id: id2.clone(),
+                    summary: "작업 완료".into(),
+                    evidence_refs: vec![format!("cargo test PASS on {SHA}")],
+                    evidence_sha: Some(SHA.into()),
+                    open_items_ack: ack.map(|a| a.to_string()),
+                    ..Default::default()
+                },
+                later,
+            )
+        };
+        let v = close(None);
+        assert_eq!(v["code"], "open_items_unacknowledged", "{v}");
+        assert_eq!(v["open_items_needing_review"][0], "ADDR-01F");
+        // Vague acknowledgement does not pass.
+        let v = close(Some("인지하고 있음"));
+        assert_eq!(v["code"], "open_items_unacknowledged", "{v}");
+        // Naming the item does.
+        let v = close(Some("ADDR-01F 정기 수집 관측이 여전히 미해결임을 인지함"));
+        assert_eq!(v["verdict"], "CLOSED", "{v}");
+    }
+
+    #[test]
+    fn issue_close_resolves_registered_open_item_with_location() {
+        let db = temp_db();
+        let mock = mock_github(SHA);
+        let g = gateway_with_mock(&db, &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        let v = g.register_open_item(
+            register_params(&id, "issue-42", vec![
+                "issue:ThunderstrikerAsterism/ai-gateway#42",
+            ]),
+            NOW,
+        );
+        assert_eq!(v["verdict"], "REGISTERED", "{v}");
+        // Approved issue_close token.
+        let v = request(&g, &id, "issue_close", vec!["src"]);
+        assert_eq!(v["code"], "approval_required", "{v}");
+        let approval_id = v["approval_id"].as_str().unwrap().to_string();
+        cli_approve_confirmed(&db, &approval_id, NOW, &approval_confirmation_phrase(&approval_id)).unwrap();
+        let issued = g.request_token(
+            TokenRequestParams {
+                session_id: id.clone(),
+                action: "issue_close".into(),
+                paths: vec!["src".into()],
+                reason: "close".into(),
+                base_sha: SHA.into(),
+                approval_id: Some(approval_id),
+                ..Default::default()
+            },
+            NOW,
+        );
+        assert_eq!(issued["verdict"], "ISSUED", "{issued}");
+        let token = issued["token"].as_str().unwrap().to_string();
+        let close = |location: Option<&str>| {
+            g.exec_github_issue_close(
+                GithubIssueCloseParams {
+                    session_id: id.clone(),
+                    token: token.clone(),
+                    owner: "ThunderstrikerAsterism".into(),
+                    repo: "ai-gateway".into(),
+                    issue_number: 42,
+                    evidence: Some(format!("실화면 검증 PASS on {SHA}")),
+                    evidence_sha: Some(SHA.into()),
+                    base_sha: SHA.into(),
+                    idempotency_key: Some("close-open-item-42".into()),
+                    evidence_location: location.map(|l| l.to_string()),
+                    ..Default::default()
+                },
+                NOW,
+            )
+        };
+        // Registered active item + no evidence location: refused
+        // before the token burn, issue untouched.
+        let v = close(None);
+        assert_eq!(v["code"], "open_item_evidence_required", "{v}");
+        assert_eq!(v["open_item_id"], "issue-42");
+        assert_eq!(v["token_burned"], false);
+        assert!(mock.state.lock().unwrap().requests.is_empty());
+        // With the location: closes and resolves the item.
+        let v = close(Some("repo:docs/ui-visual-verification/audits/kakao.json"));
+        assert_eq!(v["verdict"], "EXECUTED", "{v}");
+        assert_eq!(v["open_item_resolved"], "issue-42");
+        let v = g.list_open_items(OpenItemListParams::default(), NOW);
+        assert_eq!(v["count"], 0, "{v}");
+        let v = g.list_open_items(
+            OpenItemListParams { include_resolved: true, ..Default::default() },
+            NOW,
+        );
+        assert_eq!(v["items"][0]["status"], "RESOLVED", "{v}");
+        let locs = v["items"][0]["evidence_locations"].as_array().unwrap();
+        assert!(locs.iter().any(|l| l == "repo:docs/ui-visual-verification/audits/kakao.json"));
+        let _ = std::fs::remove_file(&db);
+    }
+
 }

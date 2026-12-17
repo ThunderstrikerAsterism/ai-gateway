@@ -434,3 +434,34 @@ Muse Code/Claude Code 연결과 실제 별무리 작업 1건의 게이트 경유
 - 상태: 목 서버 단위 테스트 50개 통과까지만 검증됐다. 사용자 PC
   실클라이언트 재검증은 NOT_VERIFIED이며, 이전 SHA의 PASS를
   승계하지 않는다.
+
+### 0.7.0 증거 원본 위치 등록 강제 (2026-12-17 구현, 실클라이언트 재검증 NOT_VERIFIED)
+
+과거 이력 전수감사 제안 4순위(패턴 14). 판정 근거가 저장소 밖에
+있는 OPEN 항목은 증거 원본 위치를 등록해야만 존재할 수 있다.
+도구가 10개에서 13개로 늘었다(`open_item_register`,
+`open_item_update`, `open_item_list` 추가). 4.1의 도구 목록
+기대값은 0.7.0부터 13개다.
+
+- 등록: `open_item_register`는 증거 원본 위치 1개 이상
+  (`repo:<경로>`, `url:https://...`, `local:<절대 경로>`,
+  `issue:<owner>/<repo>#<n>`)과 판정 기준, 세션 base SHA를
+  요구한다. 위치가 없거나 모호하거나 자격증명이 실려 있으면
+  `evidence_location_required`로 거부된다.
+- 갱신: `open_item_update`의 모든 상태 변경(종결 포함)은 새 증거
+  위치를 요구한다. 같은 상태 + 새 증거는 주기 재검토다.
+- 주기 재검토: 활성 항목이 30일 이상 재검토되지 않으면 stale이고,
+  `session_close`가 `open_items_unacknowledged`로 거부한다.
+  재검토하거나 항목 ID를 명시한 `open_items_ack`로 해소한다.
+  신선한 등록 항목은 닫기를 막지 않는다.
+- 이슈 종결 연동: 등록된 활성 항목이 있는 이슈는
+  `evidence_location` 없이는 `open_item_evidence_required`로
+  거부되고(토큰 소진 전), 성공하면 항목이 RESOLVED로 바뀐다.
+- 재검증 체크: (1) `/mcp`에 도구 13개가 보이는지, (2) 위치 없이
+  `open_item_register`가 거부되는지, (3) 위치를 넣어 등록하면
+  `open_item_list`에 보이는지, (4) 위치 없이 `open_item_update`가
+  거부되는지 확인한다.
+- 상태: 단위 테스트 55개와 stdio 스모크(도구 13개, 위치 없음·
+  모호한 위치 거부, 등록·조회)까지만 검증됐다. 사용자 PC
+  실클라이언트 재검증은 NOT_VERIFIED이며, 이전 SHA의 PASS를
+  승계하지 않는다.

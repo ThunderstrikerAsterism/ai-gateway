@@ -1,4 +1,4 @@
-# ai-gateway (M3, 0.6.0)
+# ai-gateway (M3, 0.7.0)
 
 AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9절
 (`ai-orchestration-design.md`, 저장소 밖 로컬 목표 폴더에 있음).
@@ -24,6 +24,12 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
   스크립트)을 GitHub에서 직접 조회해, 어디서도 실행되지 않는 검사 파일
   (고아 검사) 후보를 보고한다. 대상 우선순위는 CI 조회와 같다(세션 선언
   > 인자 > `AI_GATEWAY_CI_REPO`)
+- `open_item_register(session_id, item_id, title, status?, evidence_locations, decision_criteria, base_sha, owner?, repo?, note?)`
+  — OPEN 항목 등록(0.7.0). 증거 원본 위치가 필수 필드다(아래 절)
+- `open_item_update(session_id, item_id, status, evidence_locations, base_sha, decision_criteria?, note?)`
+  — 상태 변경. 종결 포함 모든 갱신에 증거 위치 새로고침이 필요하다
+- `open_item_list(status?, owner?, repo?, include_resolved?)` — 등록 항목
+  조회(읽기 전용). 오래된 순, `stale` 표시 포함
 - `github_commit(session_id, token, owner, repo, branch, message, files, deleted_paths, base_sha, idempotency_key?)`
   — commit 토큰 소진 + 실행 페이로드에 대한 강한 사전 검사 재실행 + 원격 브랜치
   HEAD가 base_sha와 같은지 확인한 뒤에야 GitHub Git Data API로
@@ -31,12 +37,16 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
   발급된 토큰으로만 실행된다
 - `github_issue_comment(session_id, token, owner, repo, issue_number, body, base_sha, idempotency_key?)`
   — issue_comment 토큰 소진 후 코멘트 게시
-- `github_issue_close(session_id, token, owner, repo, issue_number, evidence, evidence_sha, base_sha, idempotency_key?)`
+- `github_issue_close(session_id, token, owner, repo, issue_number, evidence, evidence_sha, base_sha, idempotency_key?, open_item_id?, evidence_location?)`
   — issue_close 토큰(발급에 사용자 승인 필요) + base SHA에 묶인 증거
   (`evidence_sha == base_sha`)가 있어야 실행된다. 증거 없는 종결은 거부되며,
-  증거는 종결 전에 코멘트로 남는다
-- `session_close(session_id, summary, evidence_refs, evidence_sha)` — 증거를
-  base SHA에 묶어 DB에 저장하고 세션을 닫는다. 닫힌 세션은 토큰을 받을 수 없다
+  증거는 종결 전에 코멘트로 남는다. 등록된 활성 OPEN 항목이 있는 이슈는
+  `evidence_location`(종결 증거가 있는 곳)도 필요하고, 성공하면 항목이
+  RESOLVED로 바뀐다
+- `session_close(session_id, summary, evidence_refs, evidence_sha, open_items_ack?)` — 증거를
+  base SHA에 묶어 DB에 저장하고 세션을 닫는다. 닫힌 세션은 토큰을 받을 수 없다.
+  30일 이상 재검토되지 않은 등록 OPEN 항목은 재검토하거나
+  `open_items_ack`에 항목 ID를 명시해 인지해야 닫힌다
 
 승인과 규칙 변경은 MCP 도구가 아니다. 아래 로컬 CLI로만 가능하다.
 
@@ -125,6 +135,40 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
 - `check_entrypoint_audit` 도구로 언제든 수동 감사를 돌릴 수 있고,
   결과는 DB(`entrypoint_audits`)와 감사 로그에 남는다
 
+## 증거 원본 위치 등록 강제 (0.7.0, 감사 보고서 제안 4순위)
+
+판정 근거가 저장소 밖에 있는 항목(외부 스케줄러 관측 ADDR-01F, 보안
+승인 원본 i09/i10, 실기기 검증)은 위치가 등록되지 않으면 종결도
+이관도 못 한 채 OPEN으로 쌓인다(감사 패턴 14). 게이트가 등록 시점에
+위치를 필수 필드로 강제한다.
+
+- 등록: `open_item_register`는 항목 ID(예: `ADDR-01F`, `i09`,
+  `issue-42`), 제목, 상태(OPEN/BLOCKED/NOT_VERIFIED/RESOLVED),
+  증거 원본 위치 1개 이상, 판정 기준, base SHA(세션 선언과 일치)를
+  요구한다. 대상 저장소는 인자 > 세션 선언 > `AI_GATEWAY_CI_REPO` >
+  전역 순으로 정해진다. 같은 ID 재등록은 거부하고 갱신을 안내한다
+- 위치 형식: 기계적으로 따라갈 수 있는 것만 받는다.
+  `repo:<저장소 상대 경로>`, `url:https://...`(맨 https URL도 가능),
+  `local:<절대 경로>`(맨 절대 경로·Windows `C:\...`도 가능),
+  `issue:<owner>/<repo>#<n>` 또는 `issue:#<n>`. "어딘가" 같은 모호한
+  위치와 자격증명이 실린 위치(`token=` 등)는 거부한다. 자격증명은
+  증거 위치로 저장하지 않는다
+- 갱신: `open_item_update`의 모든 상태 변경(종결 포함)은 새 증거
+  위치 1개 이상을 요구하고 기존 위치와 합친다. 같은 상태를 새
+  증거로 다시 제출하면 주기 재검토로 쳐서 오래됨(stale)이 풀린다
+- 주기 재검토 강제: 활성 항목이 30일 이상 재검토되지 않으면
+  stale이다. `session_close`는 stale이거나 위치 없는 항목이 있을 때
+  `open_items_unacknowledged`로 거부하고 항목 목록을 돌려준다.
+  항목 ID를 명시한 `open_items_ack` 인지나 재검토로 해소된다.
+  신선하게 등록된 항목은 작업을 막지 않는다. 등록 자체가 원하는
+  상태이기 때문이다
+- 이슈 종결 연동: 등록된 활성 항목이 있는 이슈(`open_item_id` 지정
+  또는 `issue:` 위치 일치)를 닫으려면 `evidence_location`이 필요하고
+  (`open_item_evidence_required`, 토큰 소진 전 거부), 종결에 성공하면
+  항목이 그 위치와 함께 RESOLVED로 바뀐다
+- 데이터는 SQLite `open_items` 테이블과 감사 로그에 남는다.
+  `open_item_list`로 조회하고 `gateway_status`가 활성/stale 수를 센다
+
 ## 사용자 승인 채널 (로컬 CLI)
 
 승인 필요 행동(`issue_close`, `policy_change`, 삭제·이동 포함)은 거부되면서
@@ -175,7 +219,7 @@ stdout이 모두 TTY가 아니면 거부하고, 대화형이어도 승인 대상
   승인 소진과 토큰 소진은 조건부 UPDATE 트랜잭션이라, 같은 DB를 보는
   게이트 프로세스가 여럿이어도 토큰 1회 사용이 깨지지 않는다
 
-검증: `cargo build` 경고 0, `cargo test` 50개 통과(M1/M2/M3 케이스 +
+검증: `cargo build` 경고 0, `cargo test` 55개 통과(M1/M2/M3 케이스 +
 재시작 후 세션·토큰 유지, 만료 거부, 동시 프로세스 토큰 1회 사용,
 구 스키마 DB 마이그레이션, 빈 GitHub 토큰=없음 취급, 비대화형
 approve/rule-edit 거부, 확인 문구 불일치 시 미승인, 0.4.0 CI 자동 조회:
@@ -188,10 +232,13 @@ approve/rule-edit 거부, 확인 문구 불일치 시 미승인, 0.4.0 CI 자동
 0.6.0 정책 전제 스캔: 호출자가 있다고 신고해도 실제 트리에 없으면
 거부, 파일·디렉터리 참조 통과, 디렉터리/파일 참조 구분, 조회 실패
 시 인용 요청만 fail-closed, 대상 없음·잘린 트리 시
-`policy_premise_unavailable`, 세션 대상 우선).
+`policy_premise_unavailable`, 세션 대상 우선, 0.7.0 증거 원본 위치
+등록: 위치 없음·모호한 위치·자격증명 위치 등록 거부, 등록·조회,
+갱신 시 위치 새로고침 요구, stale 항목만 session_close 게이트,
+등록 항목 있는 이슈 종결 시 위치 요구와 RESOLVED 전이).
 목 GitHub 서버 기반이다. 실클라이언트에서 0.4.0 CI 조회와 0.5.0
-고아 검사 감사, 0.6.0 정책 전제 스캔이 동작하는지는 아직
-NOT_VERIFIED다.
+고아 검사 감사, 0.6.0 정책 전제 스캔, 0.7.0 증거 원본 위치 등록이
+동작하는지는 아직 NOT_VERIFIED다.
 실클라이언트: 2026-12-17 Codex 0.172.0 재검증(기준 `83ac982`, 0.3.1)에서
 연결 9도구, 선언(sess-2), 다음 턴 확인 CONFIRMED·정상 발급 ISSUED,
 금지 용어 거부, 삭제 승인 전 거부→승인 후 발급까지 PASS였고 턴 간
@@ -257,10 +304,13 @@ stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. 
   github_owner/github_repo 선언 또는 AI_GATEWAY_CI_REPO 설정 후
   연속 실패 저장소에서 거부·인지 후 발급 확인), Muse Code/Claude
   Code 연결 검증 (절차·실측 기록은 docs/client-verification.md)
-- 감사 보고서 제안 4순위부터: 증거 원본 위치 등록 강제, 커밋
-  마커-변경 종류 일치 검사, 집계 규칙 고정
+- 감사 보고서 제안 5순위부터: 커밋 마커-변경 종류 일치 검사,
+  집계 규칙 고정
 - 0.5.0 고아 검사 감사 실클라이언트 재검증 (도구 10개 확인,
   check_entrypoint_audit 실행, 고아 있는 저장소에서 commit 토큰
   거부·인지 후 발급 확인), 0.6.0 정책 전제 스캔 실클라이언트
   재검증 (없는 경로를 policy_refs에 넣고 existing_paths로 있다고
-  신고해도 거부되는지, 있는 파일·디렉터리 참조는 통과하는지 확인)
+  신고해도 거부되는지, 있는 파일·디렉터리 참조는 통과하는지 확인),
+  0.7.0 증거 원본 위치 등록 실클라이언트 재검증 (도구 13개 확인,
+  위치 없는 등록 거부, 위치 등록 후 조회, 등록 항목 있는 이슈
+  종결 시 evidence_location 요구 확인)
