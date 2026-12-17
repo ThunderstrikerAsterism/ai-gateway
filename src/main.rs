@@ -48,6 +48,20 @@
 //! audit log; credential-looking locations are refused so secrets are
 //! never registered as "evidence".
 //!
+//! Commit marker consistency (audit proposal 5): a commit message
+//! marker must match the kind of paths actually changed. Security,
+//! dependency/lockfile, release/packager, CI workflow, and test
+//! contract changes require `[ci checkpoint]`; `[skip ci]` is only
+//! for documentation-only changes; `[ci defer]` is for intermediate
+//! non-checkpoint work. No marker is allowed for ordinary changes
+//! (CI runs by default, so nothing is deferred) but earns a warning,
+//! while checkpoint-required changes without `[ci checkpoint]` are
+//! refused. Path classification lives in the rules table
+//! (`marker_checkpoint_path` / `marker_docs_path`, seeded with the
+//! 별무리 cases) and is editable only via the user CLI. This is a
+//! hard check: user approval never overrides it, and github_commit
+//! re-runs it on the execution payload before burning the token.
+//!
 //! Sessions and tokens are persisted in SQLite (hash only for tokens):
 //! real MCP clients such as Codex spawn a fresh gateway process per
 //! turn, so in-memory state would lose the declared session between
@@ -105,6 +119,94 @@ const DEFAULT_FORBIDDEN_TERMS: &[&str] = &[
     "BANDO HUB",
     "공장 운임",
     "출고 운임",
+];
+
+/// Default checkpoint-required path rules (audit proposal 5), seeded
+/// into the rules table as kind `marker_checkpoint_path` with the
+/// category in the severity column. 별무리 AGENTS.md: security,
+/// dependency/lockfile, OCR approval, release/packager, and
+/// CI/test-contract changes must not defer verification — the commit
+/// needs `[ci checkpoint]`, never `[skip ci]`/`[ci defer]`/no marker.
+/// Patterns are globs (`**` crosses `/`, `*` does not). The user can
+/// disable/add rules only via `ai-gateway rule-edit`; seeding uses
+/// INSERT OR IGNORE so a disabled rule stays disabled.
+const DEFAULT_MARKER_CHECKPOINT_RULES: &[(&str, &str)] = &[
+    // CI workflows and CI configuration.
+    (".github/workflows/**", "ci_workflow"),
+    (".github/actions/**", "ci_workflow"),
+    ("**/.gitlab-ci.yml", "ci_workflow"),
+    ("**/azure-pipelines.yml", "ci_workflow"),
+    (".circleci/**", "ci_workflow"),
+    // Security surface.
+    ("**/*security*", "security"),
+    ("**/security/**", "security"),
+    ("**/dependabot.yml", "security"),
+    ("**/renovate.json*", "security"),
+    ("**/CODEOWNERS", "security"),
+    // Dependency manifests and lockfiles.
+    ("**/Cargo.toml", "dependency_or_lockfile"),
+    ("**/Cargo.lock", "dependency_or_lockfile"),
+    ("**/package.json", "dependency_or_lockfile"),
+    ("**/package-lock.json", "dependency_or_lockfile"),
+    ("**/yarn.lock", "dependency_or_lockfile"),
+    ("**/pnpm-lock.yaml", "dependency_or_lockfile"),
+    ("**/pnpm-workspace.yaml", "dependency_or_lockfile"),
+    ("**/pyproject.toml", "dependency_or_lockfile"),
+    ("**/poetry.lock", "dependency_or_lockfile"),
+    ("**/uv.lock", "dependency_or_lockfile"),
+    ("**/Pipfile*", "dependency_or_lockfile"),
+    ("**/requirements*.txt", "dependency_or_lockfile"),
+    ("**/go.mod", "dependency_or_lockfile"),
+    ("**/go.sum", "dependency_or_lockfile"),
+    ("**/Gemfile*", "dependency_or_lockfile"),
+    ("**/composer.json", "dependency_or_lockfile"),
+    ("**/composer.lock", "dependency_or_lockfile"),
+    ("**/*.lock", "dependency_or_lockfile"),
+    ("**/rust-toolchain*", "dependency_or_lockfile"),
+    ("**/.cargo/config*", "dependency_or_lockfile"),
+    ("**/.npmrc", "dependency_or_lockfile"),
+    // Release / packager / OCR approval.
+    ("**/*release*", "release_or_packager"),
+    ("**/*packag*", "release_or_packager"),
+    ("**/packager/**", "release_or_packager"),
+    ("**/installer/**", "release_or_packager"),
+    ("**/tauri.conf.json", "release_or_packager"),
+    ("**/*.iss", "release_or_packager"),
+    ("**/*.nsi", "release_or_packager"),
+    ("**/Dockerfile*", "release_or_packager"),
+    ("**/*ocr*approval*", "ocr_approval"),
+    ("**/*approval*ocr*", "ocr_approval"),
+    // Test contract.
+    ("tests/**", "test_contract"),
+    ("**/tests/**", "test_contract"),
+    ("test/**", "test_contract"),
+    ("**/__tests__/**", "test_contract"),
+    ("**/*.test.*", "test_contract"),
+    ("**/*.spec.*", "test_contract"),
+    ("**/*_test.*", "test_contract"),
+    ("**/test_*.py", "test_contract"),
+    ("**/conftest.py", "test_contract"),
+    ("**/vitest.config.*", "test_contract"),
+    ("**/jest.config.*", "test_contract"),
+    ("**/pytest.ini", "test_contract"),
+    ("**/playwright.config.*", "test_contract"),
+];
+
+/// Default documentation path rules (kind `marker_docs_path`):
+/// `[skip ci]` is allowed only when every changed path is
+/// documentation. Checkpoint rules win over docs rules, so
+/// `docs/security-*.md` is still checkpoint-required.
+const DEFAULT_MARKER_DOCS_RULES: &[&str] = &[
+    "docs/**",
+    "**/*.md",
+    "**/*.mdx",
+    "**/*.rst",
+    "README*",
+    "**/README*",
+    "LICENSE*",
+    "**/LICENSE*",
+    "CHANGELOG*",
+    "**/CHANGELOG*",
 ];
 
 /// A pending approval request lives this long; once approved, the
@@ -341,7 +443,7 @@ struct TokenRequestParams {
     /// Token lifetime in seconds (default 600, max 600).
     #[serde(default)]
     ttl_seconds: Option<i64>,
-    /// Commit message (commit action): input to the M2 pre-checks.
+    /// Commit message (commit action): input to the pre-checks, including the CI marker ([ci checkpoint] / [ci defer] / [skip ci]) checked against the changed paths.
     #[serde(default)]
     commit_message: Option<String>,
     /// Summary of the change (commit action): input to the M2 pre-checks.
@@ -804,6 +906,209 @@ fn evidence_inheritance(text: &str, base_sha: &str) -> Option<String> {
     None
 }
 
+
+/// One marker classification rule from the rules table.
+#[derive(Debug, Clone)]
+struct MarkerRule {
+    kind: String,
+    pattern: String,
+    category: String,
+}
+
+/// Glob match for marker rules: `**` crosses `/`, `*` and `?` do not.
+/// Case-insensitive (paths like `Cargo.lock` vs `cargo.lock`).
+fn marker_glob_match(pattern: &str, path: &str) -> bool {
+    let pat: Vec<char> = pattern.to_lowercase().chars().collect();
+    let txt: Vec<char> = path.to_lowercase().chars().collect();
+    fn rec(pat: &[char], txt: &[char], pi: usize, ti: usize) -> bool {
+        if pi == pat.len() {
+            return ti == txt.len();
+        }
+        if pat[pi] == '*' && pi + 1 < pat.len() && pat[pi + 1] == '*' {
+            // `**` (and a following `/`) matches any run, incl. empty.
+            let mut next = pi + 2;
+            if next < pat.len() && pat[next] == '/' {
+                next += 1;
+                if rec(pat, txt, next, ti) {
+                    return true;
+                }
+            }
+            for k in ti..=txt.len() {
+                if rec(pat, txt, next, k) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if ti == txt.len() {
+            return false;
+        }
+        match pat[pi] {
+            '*' => {
+                let mut k = ti;
+                loop {
+                    if rec(pat, txt, pi + 1, k) {
+                        return true;
+                    }
+                    if k == txt.len() || txt[k] == '/' {
+                        return false;
+                    }
+                    k += 1;
+                }
+            }
+            '?' => txt[ti] != '/' && rec(pat, txt, pi + 1, ti + 1),
+            c => c == txt[ti] && rec(pat, txt, pi + 1, ti + 1),
+        }
+    }
+    rec(&pat, &txt, 0, 0)
+}
+
+/// A rule matches a path directly, or a directory path whose contents
+/// would match (token requests may name `tests` or `.github/workflows`
+/// as the touched directory; github_commit re-checks actual files).
+fn marker_rule_matches(pattern: &str, path: &str) -> bool {
+    marker_glob_match(pattern, path)
+        || marker_glob_match(pattern, &format!("{path}/x"))
+}
+
+/// CI markers named in a commit message, canonicalised, in the order
+/// skip / defer / checkpoint. GitHub's skip spellings all count as
+/// skip: a `[ci skip]` on a workflow change defers exactly like
+/// `[skip ci]`.
+fn commit_markers(message: &str) -> Vec<&'static str> {
+    let lower = message.to_lowercase();
+    let mut out = Vec::new();
+    if ["[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]"]
+        .iter()
+        .any(|m| lower.contains(m))
+    {
+        out.push("[skip ci]");
+    }
+    if lower.contains("[ci defer]") {
+        out.push("[ci defer]");
+    }
+    if lower.contains("[ci checkpoint]") {
+        out.push("[ci checkpoint]");
+    }
+    out
+}
+
+struct MarkerViolation {
+    reason: String,
+    detail: serde_json::Value,
+}
+
+/// Commit marker vs change-kind consistency (audit proposal 5), a
+/// hard check: user approval never overrides it. Judged on the
+/// actual changed paths the gateway was given, never on a
+/// caller-reported change kind.
+///
+/// Policy (audit numbers: markers arrived 2026-12-09..11, then 91.4%
+/// of commits carried one): checkpoint-required paths (security,
+/// dependency/lockfile, release/packager, CI workflow, test
+/// contract) need `[ci checkpoint]` explicitly — `[skip ci]`,
+/// `[ci defer]`, and no marker are all refused, because the marker
+/// is the recorded verification boundary for those changes.
+/// `[skip ci]` is documentation-only. Ordinary changes with no
+/// marker are allowed with a warning: no marker runs CI by default,
+/// so nothing is deferred, and refusing every unmarked commit would
+/// break clients that request the token before writing the message.
+/// Conflicting markers are refused as ambiguous.
+fn check_commit_marker(
+    message: Option<&str>,
+    paths: &[String],
+    rules: &[MarkerRule],
+) -> Result<Option<String>, MarkerViolation> {
+    let markers = commit_markers(message.unwrap_or(""));
+    let classify = |path: &str| -> (&'static str, Option<&MarkerRule>) {
+        for rule in rules.iter().filter(|r| r.kind == "marker_checkpoint_path") {
+            if marker_rule_matches(&rule.pattern, path) {
+                return ("checkpoint", Some(rule));
+            }
+        }
+        for rule in rules.iter().filter(|r| r.kind == "marker_docs_path") {
+            if marker_rule_matches(&rule.pattern, path) {
+                return ("docs", Some(rule));
+            }
+        }
+        ("other", None)
+    };
+    let mut checkpoint_paths: Vec<serde_json::Value> = Vec::new();
+    let mut non_doc_paths: Vec<serde_json::Value> = Vec::new();
+    for path in paths {
+        let (kind, rule) = classify(path);
+        if kind == "checkpoint" {
+            let rule = rule.unwrap();
+            checkpoint_paths.push(serde_json::json!({
+                "path": path, "category": rule.category, "rule": rule.pattern,
+            }));
+        }
+        if kind != "docs" {
+            non_doc_paths.push(serde_json::json!({
+                "path": path,
+                "category": if kind == "checkpoint" {
+                    rule.map(|r| r.category.clone()).unwrap_or_default()
+                } else {
+                    "non_documentation".to_string()
+                },
+                "rule": rule.map(|r| r.pattern.clone()),
+            }));
+        }
+    }
+    let marker_json = if markers.len() == 1 {
+        serde_json::json!(markers[0])
+    } else {
+        serde_json::Value::Null
+    };
+    if markers.len() > 1 {
+        return Err(MarkerViolation {
+            reason: "commit message carries conflicting CI markers; use exactly one of \
+                     [ci checkpoint] / [ci defer] / [skip ci]"
+                .into(),
+            detail: serde_json::json!({
+                "check": "commit_marker", "markers": markers,
+                "checkpoint_required_paths": checkpoint_paths,
+            }),
+        });
+    }
+    if !checkpoint_paths.is_empty() && markers != ["[ci checkpoint]"] {
+        return Err(MarkerViolation {
+            reason: "security/dependency/lockfile/release/CI-workflow/test-contract \
+                     changes must not defer verification: the commit message needs \
+                     [ci checkpoint] (not [skip ci], [ci defer], or no marker)"
+                .into(),
+            detail: serde_json::json!({
+                "check": "commit_marker", "marker": marker_json,
+                "required_marker": "[ci checkpoint]",
+                "violations": checkpoint_paths,
+            }),
+        });
+    }
+    if markers == ["[skip ci]"] && !non_doc_paths.is_empty() {
+        return Err(MarkerViolation {
+            reason: "[skip ci] is only for documentation-only changes; this commit \
+                     touches non-documentation paths, so use [ci defer] for an \
+                     intermediate push or [ci checkpoint] at the verification boundary"
+                .into(),
+            detail: serde_json::json!({
+                "check": "commit_marker", "marker": "[skip ci]",
+                "required_marker": "[ci defer] or [ci checkpoint]",
+                "violations": non_doc_paths,
+            }),
+        });
+    }
+    if markers.is_empty() {
+        return Ok(Some(
+            "commit message has no CI marker ([ci checkpoint] / [ci defer] / \
+             [skip ci]); allowed because CI runs by default, but marker \
+             discipline is the recorded verification boundary — \
+             checkpoint-required changes must carry [ci checkpoint]"
+                .into(),
+        ));
+    }
+    Ok(None)
+}
+
 /// Canonical hash binding an approval to one exact request scope.
 fn approval_request_hash(
     p: &TokenRequestParams,
@@ -1242,6 +1547,30 @@ impl Inner {
         Ok(Err((orphans, entrypoints)))
     }
 
+    /// Enabled marker classification rules from the rules table
+    /// (user-CLI editable, like forbidden terms).
+    fn marker_rules(&self) -> Result<Vec<MarkerRule>, String> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT kind, pattern, severity FROM rules
+                 WHERE kind IN ('marker_checkpoint_path', 'marker_docs_path')
+                   AND enabled = 1 ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(MarkerRule {
+                    kind: r.get(0)?,
+                    pattern: r.get(1)?,
+                    category: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
     fn reject_token_request(
         &self,
         now: i64,
@@ -1504,6 +1833,20 @@ fn open_db(db_path: &str) -> anyhow::Result<Connection> {
             params![term, now_unix()],
         )?;
     }
+    for (pattern, category) in DEFAULT_MARKER_CHECKPOINT_RULES {
+        db.execute(
+            "INSERT OR IGNORE INTO rules (kind, pattern, severity, enabled, created_at, updated_at)
+             VALUES ('marker_checkpoint_path', ?1, ?2, 1, ?3, ?3)",
+            params![pattern, category, now_unix()],
+        )?;
+    }
+    for pattern in DEFAULT_MARKER_DOCS_RULES {
+        db.execute(
+            "INSERT OR IGNORE INTO rules (kind, pattern, severity, enabled, created_at, updated_at)
+             VALUES ('marker_docs_path', ?1, 'documentation', 1, ?2, ?2)",
+            params![pattern, now_unix()],
+        )?;
+    }
     Ok(db)
 }
 
@@ -1587,7 +1930,12 @@ impl Gateway {
                 "api_base": inner.github.api_base,
             },
             "prechecks": ["forbidden_term", "deletion_or_move", "evidence_inheritance",
-                          "policy_premise", "ci_consecutive_failure"],
+                          "policy_premise", "ci_consecutive_failure", "commit_marker"],
+            "commit_marker_check": {
+                "rule": "security/dependency/lockfile/release/CI-workflow/test-contract paths require [ci checkpoint]; [skip ci] is documentation-only; [ci defer] is intermediate non-checkpoint work; conflicting markers are refused",
+                "no_marker_policy": "ordinary changes without a marker are allowed with a warning (CI runs by default); checkpoint-required changes without [ci checkpoint] are refused",
+                "classification": "rules table kinds marker_checkpoint_path / marker_docs_path (glob patterns, 별무리 seeds), editable only via rule-edit CLI; judged on actual changed paths, hard check that approval cannot override, re-run at github_commit execution",
+            },
             "ci_check": {
                 "source": "gateway queries GitHub Actions itself; caller-reported counts are not trusted",
                 "target_precedence": "session declaration > token request > AI_GATEWAY_CI_REPO",
@@ -2061,6 +2409,31 @@ impl Gateway {
                      cannot be cited as current; evidence is bound to its SHA",
                     serde_json::json!({"check": "evidence_inheritance", "evidence": evidence}),
                 );
+            }
+            // 7. Commit marker vs change kind (audit proposal 5), a
+            // hard check before the approval gate: approval cannot
+            // override it. Judged on the actual paths (touched +
+            // deleted + renamed), never a caller-reported kind.
+            let marker_rules = match inner.marker_rules() {
+                Ok(r) => r,
+                Err(_) => return Inner::audit_unavailable(),
+            };
+            let mut marker_paths: Vec<String> = paths.clone();
+            for raw in p.deleted_paths.iter().chain(p.renamed_paths.iter()) {
+                if let Some(path) = normalize_path(raw) {
+                    if !marker_paths.contains(&path) {
+                        marker_paths.push(path);
+                    }
+                }
+            }
+            match check_commit_marker(p.commit_message.as_deref(), &marker_paths, &marker_rules) {
+                Ok(Some(warning)) => warnings.push(warning),
+                Ok(None) => {}
+                Err(v) => {
+                    return inner.reject_token_request_detail(
+                        now, &p, "commit_marker_mismatch", &v.reason, v.detail,
+                    );
+                }
             }
             // Repository lookup target shared by pre-checks 4 and 5
             // (and the entrypoint gate). Precedence: session
@@ -3495,9 +3868,17 @@ impl Inner {
             o.insert("code".into(), serde_json::json!(code));
         }
         match self.audit(now, Some(session_id), event, Some(action), "REJECTED", reason, token_id, &d) {
-            Ok(()) => serde_json::json!({
-                "verdict": "REJECTED", "code": code, "reason": reason, "token_burned": false,
-            }),
+            Ok(()) => {
+                let mut out = serde_json::json!({
+                    "verdict": "REJECTED", "code": code, "reason": reason, "token_burned": false,
+                });
+                if let (Some(o), Some(e)) = (out.as_object_mut(), d.as_object()) {
+                    for (k, v) in e {
+                        o.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                out
+            }
             Err(_) => Self::audit_unavailable(),
         }
     }
@@ -3879,6 +4260,20 @@ impl Gateway {
                  cannot be cited as current; evidence is bound to its SHA",
                 Some(&record.id),
                 serde_json::json!({"check": "evidence_inheritance", "evidence": evidence}),
+            );
+        }
+        // Marker consistency re-run on the execution payload: a token
+        // issued for a clean message/paths cannot execute a
+        // [skip ci] workflow change. Hard check; the approval-backed
+        // token does not override it, and the token is not burned.
+        let marker_rules = match inner.marker_rules() {
+            Ok(r) => r,
+            Err(_) => return Inner::audit_unavailable(),
+        };
+        if let Err(v) = check_commit_marker(Some(&p.message), &all_paths, &marker_rules) {
+            return inner.github_reject(
+                now, event, &p.session_id, "commit", "commit_marker_mismatch",
+                &v.reason, Some(&record.id), v.detail,
             );
         }
         if !deleted.is_empty() && !record.approved {
@@ -4849,7 +5244,7 @@ impl Gateway {
         self.confirm(p, now_unix()).to_string()
     }
 
-    #[tool(description = "Request a single-use write token for one action (file_write, commit, issue_comment, issue_close, policy_change) bound to paths and base_sha. Requires a confirmed session. Commit requests run five pre-checks (forbidden terms, deletion/move, evidence inheritance, policy premise, consecutive CI failure) plus the orphan-check entrypoint audit gate (orphan_check_ack). issue_close, policy_change, and deletion/move writes need a user approval_id from the local CLI.")]
+    #[tool(description = "Request a single-use write token for one action (file_write, commit, issue_comment, issue_close, policy_change) bound to paths and base_sha. Requires a confirmed session. Commit requests run pre-checks (forbidden terms, deletion/move, evidence inheritance, policy premise, consecutive CI failure, commit marker vs change kind: security/dependency/lockfile/release/CI-workflow/test-contract paths require [ci checkpoint] in commit_message, [skip ci] is documentation-only) plus the orphan-check entrypoint audit gate (orphan_check_ack). issue_close, policy_change, and deletion/move writes need a user approval_id from the local CLI.")]
     fn token_request(&self, Parameters(p): Parameters<TokenRequestParams>) -> String {
         self.request_token(p, now_unix()).to_string()
     }
@@ -4966,7 +5361,9 @@ fn cli_mutation_command(args: &[String]) -> Option<&'static str> {
     match args.first().map(|s| s.as_str()) {
         Some("approve") => Some("approve"),
         Some("rule-edit") => match args.get(1).map(|s| s.as_str()) {
-            Some("add" | "disable" | "enable") => Some("rule-edit"),
+            Some("add" | "add-marker-path" | "add-docs-path" | "disable" | "enable") => {
+                Some("rule-edit")
+            }
             _ => None,
         },
         _ => None,
@@ -5160,7 +5557,7 @@ fn cli_approvals(db_path: &str) -> anyhow::Result<String> {
 /// "<op> <id>"). None for the read-only list.
 fn rule_edit_confirmation_phrase(args: &[String]) -> Option<String> {
     match args.first().map(|s| s.as_str()) {
-        Some("add") => args.get(1).cloned(),
+        Some("add" | "add-marker-path" | "add-docs-path") => args.get(1).cloned(),
         Some(op @ ("disable" | "enable")) => args.get(1).map(|id| format!("{op} {id}")),
         _ => None,
     }
@@ -5168,8 +5565,13 @@ fn rule_edit_confirmation_phrase(args: &[String]) -> Option<String> {
 
 fn rule_edit_summary(args: &[String]) -> String {
     match args.first().map(|s| s.as_str()) {
-        Some("add") => format!(
-            "규칙 변경 요약 / rule change summary\n- op: add forbidden_term\n- pattern: {:?}",
+        Some(op @ ("add" | "add-marker-path" | "add-docs-path")) => format!(
+            "규칙 변경 요약 / rule change summary\n- op: {op} {}\n- pattern: {:?}",
+            match op {
+                "add-marker-path" => "marker_checkpoint_path (requires [ci checkpoint])",
+                "add-docs-path" => "marker_docs_path ([skip ci] allowed)",
+                _ => "forbidden_term",
+            },
             args.get(1).map(|s| s.as_str()).unwrap_or("")
         ),
         Some(op @ ("disable" | "enable")) => format!(
@@ -5225,26 +5627,31 @@ fn cli_rule_edit_confirmed(
                 .collect::<Result<_, _>>()?;
             Ok(rows.join("\n"))
         }
-        Some("add") => {
+        Some(op @ ("add" | "add-marker-path" | "add-docs-path")) => {
             let pattern = args
                 .get(1)
-                .ok_or_else(|| anyhow::anyhow!("usage: rule-edit add <pattern>"))?;
+                .ok_or_else(|| anyhow::anyhow!("usage: rule-edit {op} <pattern>"))?;
+            let (kind, severity) = match op {
+                "add-marker-path" => ("marker_checkpoint_path", "checkpoint_required"),
+                "add-docs-path" => ("marker_docs_path", "documentation"),
+                _ => ("forbidden_term", "block"),
+            };
             let tx = db.transaction()?;
             tx.execute(
                 "INSERT INTO rules (kind, pattern, severity, enabled, created_at, updated_at)
-                 VALUES ('forbidden_term', ?1, 'block', 1, ?2, ?2)
-                 ON CONFLICT(kind, pattern) DO UPDATE SET enabled = 1, updated_at = ?2",
-                params![pattern, now],
+                 VALUES (?1, ?2, ?3, 1, ?4, ?4)
+                 ON CONFLICT(kind, pattern) DO UPDATE SET enabled = 1, updated_at = ?4",
+                params![kind, pattern, severity, now],
             )?;
             cli_audit(
                 &tx,
                 "rule_edit",
                 "CHANGED",
                 "",
-                &serde_json::json!({"op": "add", "kind": "forbidden_term", "pattern": pattern}),
+                &serde_json::json!({"op": op, "kind": kind, "pattern": pattern}),
             )?;
             tx.commit()?;
-            Ok(format!("forbidden_term enabled: {pattern:?}"))
+            Ok(format!("{kind} enabled: {pattern:?}"))
         }
         Some(op @ ("disable" | "enable")) => {
             let id: i64 = args
@@ -5270,7 +5677,7 @@ fn cli_rule_edit_confirmed(
             Ok(format!("rule {id} {op}d"))
         }
         Some(other) => anyhow::bail!(
-            "unknown rule-edit command: {other} (list | add <pattern> | disable <id> | enable <id>)"
+            "unknown rule-edit command: {other} (list | add <pattern> | add-marker-path <glob> | add-docs-path <glob> | disable <id> | enable <id>)"
         ),
     }
 }
@@ -5292,7 +5699,7 @@ const CLI_USAGE: &str = "usage:
   ai-gateway [--db <path>]                 run the stdio MCP server
   ai-gateway approve <approval_id> [--db <path>]
   ai-gateway approvals [--db <path>]       list pending/approved approvals
-  ai-gateway rule-edit list|add <pattern>|disable <id>|enable <id> [--db <path>]
+  ai-gateway rule-edit list|add <pattern>|add-marker-path <glob>|add-docs-path <glob>|disable <id>|enable <id> [--db <path>]
 The database path defaults to $AI_GATEWAY_DB or ./ai-gateway.db.
 approve and mutating rule-edit are user-only: they are not MCP tools,
 run only in an interactive terminal (stdin/stdout TTYs), and require
@@ -5816,6 +6223,263 @@ mod tests {
             Some("native workbook boundary checks 연속 실패 인지, 원인 조사 중".into());
         let v = g.request_token(p, NOW);
         assert_eq!(v["verdict"], "ISSUED", "{v}");
+    }
+
+
+    // ---- Audit proposal 5: commit marker vs change kind ----
+
+    fn confirmed_wide(g: &Gateway) -> String {
+        let v = g.declare(
+            SessionDeclareParams {
+                goal: "marker test".into(),
+                scope_paths: vec![
+                    "src".into(), "docs".into(), ".github".into(), "tests".into(),
+                    "Cargo.lock".into(), "notes".into(), "README.md".into(),
+                ],
+                forbidden: vec![],
+                base_sha: SHA.into(),
+                ..Default::default()
+            },
+            NOW,
+        );
+        assert_eq!(v["verdict"], "DECLARED", "{v}");
+        let id = v["session_id"].as_str().unwrap().to_string();
+        let v = g.confirm(
+            InstructionConfirmParams {
+                session_id: id.clone(),
+                restated_constraints: "승인 없는 폐기 금지, 증거는 SHA에 묶는다".into(),
+            },
+            NOW,
+        );
+        assert_eq!(v["verdict"], "CONFIRMED", "{v}");
+        id
+    }
+
+    fn marker_request(
+        g: &Gateway,
+        id: &str,
+        paths: Vec<&str>,
+        message: Option<&str>,
+    ) -> serde_json::Value {
+        g.request_token(
+            TokenRequestParams {
+                session_id: id.into(),
+                action: "commit".into(),
+                paths: paths.iter().map(|s| s.to_string()).collect(),
+                reason: "marker test".into(),
+                base_sha: SHA.into(),
+                commit_message: message.map(|m| m.to_string()),
+                ..Default::default()
+            },
+            NOW,
+        )
+    }
+
+    #[test]
+    fn marker_checkpoint_paths_refuse_skip_defer_and_no_marker() {
+        let g = gateway();
+        let id = confirmed_wide(&g);
+        // Security file + [skip ci].
+        let v = marker_request(
+            &g, &id, vec!["docs/security-release-gate.md"],
+            Some("docs: 보안 게이트 기록 [skip ci]"),
+        );
+        assert_eq!(v["code"], "commit_marker_mismatch", "{v}");
+        assert_eq!(v["required_marker"], "[ci checkpoint]");
+        assert_eq!(v["violations"][0]["path"], "docs/security-release-gate.md");
+        assert_eq!(v["violations"][0]["category"], "security");
+        // Workflow change + [ci defer].
+        let v = marker_request(
+            &g, &id, vec![".github/workflows/native-ci.yml"],
+            Some("ci: 워크플로 조정 [ci defer]"),
+        );
+        assert_eq!(v["code"], "commit_marker_mismatch", "{v}");
+        assert_eq!(v["violations"][0]["category"], "ci_workflow");
+        assert_eq!(v["violations"][0]["rule"], ".github/workflows/**");
+        // Lockfile + no marker, and test contract + [ci skip] spelling.
+        let v = marker_request(&g, &id, vec!["Cargo.lock"], Some("chore: 의존성 갱신"));
+        assert_eq!(v["code"], "commit_marker_mismatch", "{v}");
+        assert_eq!(v["violations"][0]["category"], "dependency_or_lockfile");
+        let v = marker_request(
+            &g, &id, vec!["tests/ledger.test.mjs"],
+            Some("test: 계약 조정 [ci skip]"),
+        );
+        assert_eq!(v["code"], "commit_marker_mismatch", "{v}");
+        assert_eq!(v["violations"][0]["category"], "test_contract");
+        // Approval cannot override: a deletion workflow change with
+        // [skip ci] is refused by the marker check, not parked in the
+        // approval queue.
+        let v = g.request_token(
+            TokenRequestParams {
+                paths: vec![".github/workflows/native-ci.yml".into()],
+                deleted_paths: vec![".github/workflows/native-ci.yml".into()],
+                commit_message: Some("ci: 워크플로 삭제 [skip ci]".into()),
+                ..commit_params(&id)
+            },
+            NOW,
+        );
+        assert_eq!(v["code"], "commit_marker_mismatch", "{v}");
+        // The same paths with [ci checkpoint] issue.
+        let v = marker_request(
+            &g, &id, vec![".github/workflows/native-ci.yml", "Cargo.lock"],
+            Some("ci: 워크플로와 lockfile [ci checkpoint]"),
+        );
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+    }
+
+    #[test]
+    fn marker_skip_is_docs_only_and_conflicts_are_refused() {
+        let g = gateway();
+        let id = confirmed_wide(&g);
+        // Documentation-only + [skip ci] passes.
+        let v = marker_request(
+            &g, &id, vec!["docs/guide.md", "README.md"],
+            Some("docs: 안내 갱신 [skip ci]"),
+        );
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        // Code + [skip ci] is refused, naming the non-doc path.
+        let v = marker_request(
+            &g, &id, vec!["docs/guide.md", "src/main.rs"],
+            Some("fix: 수정 [skip ci]"),
+        );
+        assert_eq!(v["code"], "commit_marker_mismatch", "{v}");
+        assert_eq!(v["violations"][0]["path"], "src/main.rs");
+        assert_eq!(v["violations"][0]["category"], "non_documentation");
+        // Code + [ci defer] (intermediate) and + [ci checkpoint] pass.
+        let v = marker_request(&g, &id, vec!["src/main.rs"], Some("fix: 중간 [ci defer]"));
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        let v = marker_request(
+            &g, &id, vec!["src/main.rs"], Some("fix: 최종 [ci checkpoint]"),
+        );
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        // Conflicting markers are ambiguous and refused.
+        let v = marker_request(
+            &g, &id, vec!["src/main.rs"],
+            Some("fix: 수정 [skip ci] [ci checkpoint]"),
+        );
+        assert_eq!(v["code"], "commit_marker_mismatch", "{v}");
+        assert_eq!(v["markers"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn marker_no_marker_ordinary_change_warns_but_issues() {
+        // No-marker policy: CI runs by default, so an ordinary change
+        // defers nothing; it issues with a warning instead of being
+        // refused (checkpoint-required paths are refused, see above).
+        let g = gateway();
+        let id = confirmed_wide(&g);
+        let v = marker_request(&g, &id, vec!["src/main.rs"], Some("fix: 마커 없음"));
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        assert!(
+            v["warnings"].to_string().contains("no CI marker"),
+            "{v}"
+        );
+        // No commit_message at all is the same no-marker case.
+        let v = marker_request(&g, &id, vec!["src/main.rs"], None);
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        assert!(v["warnings"].to_string().contains("no CI marker"), "{v}");
+    }
+
+    #[test]
+    fn marker_rules_adjustable_only_via_cli() {
+        let db = temp_db();
+        let g = gateway_at(&db);
+        let id = confirmed_wide(&g);
+        // Before the rule exists, generated code may defer.
+        let v = marker_request(
+            &g, &id, vec!["src/generated/table.rs"], Some("fix: 생성물 [ci defer]"),
+        );
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        // User adds a checkpoint path rule via the CLI; the running
+        // gateway picks it up and now requires [ci checkpoint].
+        cli_rule_edit_confirmed(
+            &db,
+            &["add-marker-path".into(), "src/generated/**".into()],
+            NOW,
+            Some("src/generated/**"),
+        )
+        .unwrap();
+        let v = marker_request(
+            &g, &id, vec!["src/generated/table.rs"], Some("fix: 생성물 [ci defer]"),
+        );
+        assert_eq!(v["code"], "commit_marker_mismatch", "{v}");
+        assert_eq!(v["violations"][0]["rule"], "src/generated/**");
+        // User adds a docs path rule; [skip ci] then covers notes/.
+        cli_rule_edit_confirmed(
+            &db,
+            &["add-docs-path".into(), "notes/**".into()],
+            NOW,
+            Some("notes/**"),
+        )
+        .unwrap();
+        let v = marker_request(
+            &g, &id, vec!["notes/todo.txt"], Some("docs: 메모 [skip ci]"),
+        );
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        // Disabling the checkpoint rule via CLI restores defer.
+        let list = cli_rule_edit_confirmed(&db, &["list".into()], NOW, None).unwrap();
+        let rule_id = list
+            .lines()
+            .find(|l| l.contains("src/generated/**"))
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap()
+            .to_string();
+        cli_rule_edit_confirmed(
+            &db,
+            &["disable".into(), rule_id.clone()],
+            NOW,
+            Some(&format!("disable {rule_id}")),
+        )
+        .unwrap();
+        let v = marker_request(
+            &g, &id, vec!["src/generated/table.rs"], Some("fix: 생성물 [ci defer]"),
+        );
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        assert_eq!(audit_count(&g, "rule_edit", "CHANGED"), 3);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn github_commit_execution_rechecks_marker() {
+        let mock = mock_github(SHA);
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed_wide(&g);
+        // Token issued for a checkpoint workflow commit cannot execute
+        // the same file under [skip ci].
+        let issued = marker_request(
+            &g, &id, vec![".github/workflows/native-ci.yml"],
+            Some("ci: 워크플로 조정 [ci checkpoint]"),
+        );
+        assert_eq!(issued["verdict"], "ISSUED", "{issued}");
+        let token = issued["token"].as_str().unwrap().to_string();
+        let mut p = exec_commit_params(&id, &token, None);
+        p.message = "ci: 워크플로 조정 [skip ci]".into();
+        p.files = vec![FileChange {
+            path: ".github/workflows/native-ci.yml".into(),
+            content: "jobs: {}\n".into(),
+        }];
+        let v = g.exec_github_commit(p, NOW);
+        assert_eq!(v["code"], "commit_marker_mismatch", "{v}");
+        assert_eq!(v["token_burned"], false);
+        assert_eq!(v["violations"][0]["category"], "ci_workflow");
+        // No GitHub write call happened; only CI lookups at issuance.
+        assert!(mock
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|(m, path, _, _)| m == "GET"
+                && (path.contains("/actions/runs") || path.contains("/git/trees/"))));
+        // Token is still usable for the checkpoint execution.
+        let mut p = exec_commit_params(&id, &token, None);
+        p.message = "ci: 워크플로 조정 [ci checkpoint]".into();
+        p.files = vec![FileChange {
+            path: ".github/workflows/native-ci.yml".into(),
+            content: "jobs: {}\n".into(),
+        }];
+        let v = g.exec_github_commit(p, NOW);
+        assert_eq!(v["verdict"], "EXECUTED", "{v}");
     }
 
     #[test]

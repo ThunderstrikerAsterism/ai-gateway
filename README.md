@@ -1,4 +1,4 @@
-# ai-gateway (M3, 0.7.0)
+# ai-gateway (M3, 0.8.0)
 
 AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9절
 (`ai-orchestration-design.md`, 저장소 밖 로컬 목표 폴더에 있음).
@@ -16,7 +16,7 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
   되풀이해야 CONFIRMED. 확인된 세션만 토큰을 받을 수 있다
 - `token_request(session_id, action, paths, reason, base_sha, ...)` — 행동별 1회용 토큰
   발급. action: `file_write` / `commit` / `issue_comment` / `issue_close` /
-  `policy_change`. commit 요청은 아래 사전 검사 5종을 거친다
+  `policy_change`. commit 요청은 아래 사전 검사를 거친다
 - `token_consume(session_id, token, action, paths, base_sha)` — 쓰기 시점 검증 후 소진
 - `check_entrypoint_audit(session_id?, owner?, repo?, branch?)` — 검사 파일
   도달 가능성 감사(0.5.0). 게이트가 저장소 트리와 진입점 파일(워크플로,
@@ -50,7 +50,7 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
 
 승인과 규칙 변경은 MCP 도구가 아니다. 아래 로컬 CLI로만 가능하다.
 
-## 사전 검사 5종 (M2, commit 토큰 발급 전)
+## 사전 검사 (commit 토큰 발급 전)
 
 검사 입력은 `token_request`의 `commit_message` / `change_summary` / `paths` /
 `deleted_paths` / `renamed_paths` / `policy_refs` / `ci_failure_ack`다.
@@ -100,8 +100,33 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
    싸다. commit 토큰만 막히고 이미 발급된 토큰은 취소되지 않는다).
    토큰 값은 응답·감사 로그에 남지 않는다
 
-강한 검사(1·3·4·5)는 승인 게이트보다 먼저 실행된다. 사용자 승인이 금지 용어나
-증거 승계를 덮어주지는 않는다.
+6. **커밋 마커-변경 종류 일치** (`commit_marker_mismatch`, 0.8.0,
+   감사 보고서 제안 5순위) — 커밋 메시지의 CI 마커를 실제 변경
+   경로(`paths`+`deleted_paths`+`renamed_paths`) 종류와 대조한다.
+   호출자가 신고한 변경 종류는 신뢰하지 않는다. 보안·의존성·
+   lockfile·릴리스/패키저·OCR 승인·CI 워크플로·테스트 계약 경로는
+   `[ci checkpoint]`가 필수다. `[skip ci]`(GitHub의 `[ci skip]` 등
+   다른 표기 포함), `[ci defer]`, 마커 없음은 전부 거부되고, 어떤
+   파일이 어떤 분류 규칙에 걸렸는지 응답 `violations`에 실린다.
+   `[skip ci]`는 문서만 바꾼 커밋에만 허용된다. `[ci defer]`는
+   중간 push용으로 checkpoint 필수 경로가 없을 때만 허용된다.
+   마커가 둘 이상이면 모호하므로 거부한다. 마커 없음 정책: 일반
+   변경은 경고(`warnings`)와 함께 발급한다. 마커가 없으면 CI가
+   기본 실행되어 연기되는 것이 없고, 토큰 요청 시점에 메시지가
+   아직 없는 클라이언트를 전부 막으면 과도하기 때문이다(감사
+   수치: 마커 도입 후 준수율 91.4%). 단 checkpoint 필수 변경의
+   마커 없음은 거부한다. 그 변경에서는 마커가 기록된 검증
+   경계이기 때문이다. 경로 분류는 rules 테이블의
+   `marker_checkpoint_path`/`marker_docs_path` glob 규칙(별무리
+   사례 시드)으로 조정할 수 있고, 변경은 `rule-edit` CLI로만
+   가능하다. checkpoint 규칙이 문서 규칙보다 우선한다
+   (`docs/security-*.md`는 문서여도 checkpoint 필수).
+   `github_commit` 실행 시점에도 실제 파일 목록으로 재검사하며,
+   승인받아 발급된 토큰으로도 우회할 수 없다(토큰은 소진되지
+   않는다)
+
+강한 검사(1·3·4·5·6)는 승인 게이트보다 먼저 실행된다. 사용자 승인이 금지
+용어나 증거 승계, 마커 불일치를 덮어주지는 않는다.
 
 ## 고아 검사 진입점 감사 (0.5.0, 감사 보고서 제안 2순위)
 
@@ -181,6 +206,8 @@ ai-gateway approvals                 # 대기/승인된 요청 목록 (읽기 �
 ai-gateway approve <approval_id>     # 승인 (대화형 터미널 + 확인 문구 입력)
 ai-gateway rule-edit list            # 금지 용어 규칙 목록 (읽기 전용)
 ai-gateway rule-edit add <pattern>   # 금지 용어 추가 (대화형 + 확인 문구)
+ai-gateway rule-edit add-marker-path <glob>  # [ci checkpoint] 필수 경로 규칙 추가
+ai-gateway rule-edit add-docs-path <glob>    # 문서 경로 규칙 추가 ([skip ci] 허용)
 ai-gateway rule-edit disable <id>    # 규칙 비활성화 (대화형 + 확인 문구)
 ai-gateway rule-edit enable <id>     # 규칙 활성화 (대화형 + 확인 문구)
 ```
@@ -219,7 +246,7 @@ stdout이 모두 TTY가 아니면 거부하고, 대화형이어도 승인 대상
   승인 소진과 토큰 소진은 조건부 UPDATE 트랜잭션이라, 같은 DB를 보는
   게이트 프로세스가 여럿이어도 토큰 1회 사용이 깨지지 않는다
 
-검증: `cargo build` 경고 0, `cargo test` 55개 통과(M1/M2/M3 케이스 +
+검증: `cargo build` 경고 0, `cargo test` 60개 통과(M1/M2/M3 케이스 +
 재시작 후 세션·토큰 유지, 만료 거부, 동시 프로세스 토큰 1회 사용,
 구 스키마 DB 마이그레이션, 빈 GitHub 토큰=없음 취급, 비대화형
 approve/rule-edit 거부, 확인 문구 불일치 시 미승인, 0.4.0 CI 자동 조회:
@@ -235,10 +262,15 @@ approve/rule-edit 거부, 확인 문구 불일치 시 미승인, 0.4.0 CI 자동
 `policy_premise_unavailable`, 세션 대상 우선, 0.7.0 증거 원본 위치
 등록: 위치 없음·모호한 위치·자격증명 위치 등록 거부, 등록·조회,
 갱신 시 위치 새로고침 요구, stale 항목만 session_close 게이트,
-등록 항목 있는 이슈 종결 시 위치 요구와 RESOLVED 전이).
+등록 항목 있는 이슈 종결 시 위치 요구와 RESOLVED 전이, 0.8.0 커밋
+마커 검사: 보안 파일+[skip ci]·워크플로+[ci defer]·lockfile/테스트
+계약+마커 없음 거부와 violations 명시, 승인으로 우회 불가, 문서만+
+[skip ci] 통과, 코드+[skip ci] 거부, 코드+[ci defer]/[ci checkpoint]
+통과, 마커 충돌 거부, 마커 없는 일반 변경은 경고 후 발급, 분류
+규칙 CLI 조정, github_commit 실행 단계 재검사).
 목 GitHub 서버 기반이다. 실클라이언트에서 0.4.0 CI 조회와 0.5.0
-고아 검사 감사, 0.6.0 정책 전제 스캔, 0.7.0 증거 원본 위치 등록이
-동작하는지는 아직 NOT_VERIFIED다.
+고아 검사 감사, 0.6.0 정책 전제 스캔, 0.7.0 증거 원본 위치 등록,
+0.8.0 커밋 마커 검사가 동작하는지는 아직 NOT_VERIFIED다.
 실클라이언트: 2026-12-17 Codex 0.172.0 재검증(기준 `83ac982`, 0.3.1)에서
 연결 9도구, 선언(sess-2), 다음 턴 확인 CONFIRMED·정상 발급 ISSUED,
 금지 용어 거부, 삭제 승인 전 거부→승인 후 발급까지 PASS였고 턴 간
@@ -304,8 +336,7 @@ stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. 
   github_owner/github_repo 선언 또는 AI_GATEWAY_CI_REPO 설정 후
   연속 실패 저장소에서 거부·인지 후 발급 확인), Muse Code/Claude
   Code 연결 검증 (절차·실측 기록은 docs/client-verification.md)
-- 감사 보고서 제안 5순위부터: 커밋 마커-변경 종류 일치 검사,
-  집계 규칙 고정
+- 감사 보고서 제안 6순위부터: 집계 규칙 고정
 - 0.5.0 고아 검사 감사 실클라이언트 재검증 (도구 10개 확인,
   check_entrypoint_audit 실행, 고아 있는 저장소에서 commit 토큰
   거부·인지 후 발급 확인), 0.6.0 정책 전제 스캔 실클라이언트
@@ -313,4 +344,6 @@ stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. 
   신고해도 거부되는지, 있는 파일·디렉터리 참조는 통과하는지 확인),
   0.7.0 증거 원본 위치 등록 실클라이언트 재검증 (도구 13개 확인,
   위치 없는 등록 거부, 위치 등록 후 조회, 등록 항목 있는 이슈
-  종결 시 evidence_location 요구 확인)
+  종결 시 evidence_location 요구 확인), 0.8.0 커밋 마커 검사
+  실클라이언트 재검증 (보안/워크플로 경로+[skip ci]/[ci defer] 거부,
+  문서만+[skip ci] 발급, 마커 없는 일반 변경 경고 후 발급 확인)

@@ -465,3 +465,35 @@ Muse Code/Claude Code 연결과 실제 별무리 작업 1건의 게이트 경유
   모호한 위치 거부, 등록·조회)까지만 검증됐다. 사용자 PC
   실클라이언트 재검증은 NOT_VERIFIED이며, 이전 SHA의 PASS를
   승계하지 않는다.
+
+### 0.8.0 커밋 마커-변경 종류 일치 검사 (2026-12-17 구현, 실클라이언트 재검증 NOT_VERIFIED)
+
+과거 이력 전수감사 제안 5순위. commit 토큰 요청과 `github_commit`
+실행 양쪽에서 커밋 메시지의 CI 마커를 실제 변경 경로 종류와
+대조한다. 도구 수는 13개 그대로다.
+
+- checkpoint 필수: 보안·의존성·lockfile·릴리스/패키저·OCR 승인·
+  CI 워크플로·테스트 계약 경로는 `[ci checkpoint]`가 있어야 한다.
+  `[skip ci]`(다른 skip 표기 포함), `[ci defer]`, 마커 없음은
+  `commit_marker_mismatch`로 거부되고 응답 `violations`에 파일·
+  분류·규칙이 실린다. 사용자 승인으로 우회할 수 없다.
+- `[skip ci]`는 문서만 바꾼 커밋에만 허용된다. 코드가 섞이면
+  거부된다. `[ci defer]`는 checkpoint 필수 경로가 없는 중간
+  push에만 허용된다. 마커가 둘 이상이면 거부된다.
+- 마커 없음 정책: 일반 변경은 경고(`warnings`)와 함께 발급된다
+  (마커가 없으면 CI가 기본 실행되어 연기되는 것이 없다).
+  checkpoint 필수 변경의 마커 없음만 거부된다.
+- 경로 분류는 rules 테이블의 `marker_checkpoint_path`/
+  `marker_docs_path` glob 규칙(별무리 사례 시드)이며,
+  `ai-gateway rule-edit add-marker-path <glob>` /
+  `add-docs-path <glob>` / `disable <id>`로만 조정한다.
+- 재검증 체크: (1) 보안 또는 워크플로 경로에 `[skip ci]`나
+  `[ci defer]`를 붙인 commit 토큰 요청이
+  `commit_marker_mismatch`로 거부되고 `violations`에 그 파일이
+  보이는지, (2) 문서만 바꾼 `[skip ci]` 요청은 발급되는지,
+  (3) 마커 없는 일반 코드 변경은 경고와 함께 발급되는지,
+  (4) checkpoint로 발급받은 토큰으로 `[skip ci]` 메시지를
+  `github_commit` 실행하면 토큰 소진 없이 거부되는지 확인한다.
+- 상태: 단위 테스트 60개 통과까지만 검증됐다. 사용자 PC
+  실클라이언트 재검증은 NOT_VERIFIED이며, 이전 SHA의 PASS를
+  승계하지 않는다.
