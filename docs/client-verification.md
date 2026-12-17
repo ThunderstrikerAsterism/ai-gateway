@@ -352,3 +352,25 @@ approval_id 끝 6자(규칙 변경은 변경 대상)를 직접 타이핑해야 �
 승인 확인)은 아직 안 됐으므로, 그 항목은 NOT_VERIFIED로 남긴다.**
 Muse Code/Claude Code 연결과 실제 별무리 작업 1건의 게이트 경유도
 여전히 NOT_VERIFIED다.
+
+### 0.4.0 CI 자동 조회 (2026-12-17 구현, 실클라이언트 재검증 NOT_VERIFIED)
+
+과거 이력 전수감사 제안 1순위. 사전 검사 5(연속 CI 실패)가 호출자
+신고값이 아니라 게이트의 GitHub Actions 직접 조회로 판정한다.
+
+- 조회 대상: 세션 선언 `github_owner/github_repo/github_branch` >
+  토큰 요청 `ci_owner/ci_repo/ci_branch` > 환경변수
+  `AI_GATEWAY_CI_REPO`(`owner/repo`)·`AI_GATEWAY_CI_BRANCH`(기본 main).
+  셋 다 없으면 commit 토큰은 `ci_status_unavailable`로 거부된다
+  (fail-closed). 검증 시에는 세션 선언에 저장소를 넣거나 게이트
+  프로세스 환경에 `AI_GATEWAY_CI_REPO`를 설정해야 정상 발급이 된다.
+- 인증: `AI_GATEWAY_GITHUB_TOKEN`이 있으면 사용, 없으면 무인증 조회
+  (공개 저장소). 토큰 값은 응답·감사 로그에 남지 않는다.
+- 재검증 체크: 연속 실패 중인 워크플로가 있는 저장소에서 (1) 인지
+  문구 없는 commit 토큰 요청이 `ci_failure_unacknowledged`로 거부되고
+  워크플로·실패 단계가 응답에 실리는지, (2) 워크플로명/단계명을
+  명시한 `ci_failure_ack`로 재요청하면 발급되는지, (3) 호출자가
+  `ci_consecutive_failures=0`으로 신고해도 거부되는지 확인한다.
+- 상태: 목 서버 단위 테스트 39개 통과까지만 검증됐다. 사용자 PC
+  실클라이언트 재검증은 NOT_VERIFIED이며, 이전 SHA의 PASS를 승계하지
+  않는다.

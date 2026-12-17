@@ -109,6 +109,12 @@ struct Session {
     scope_paths: Vec<String>,
     forbidden: Vec<String>,
     base_sha: String,
+    /// CI lookup target bound at declaration (pre-check 5). When set,
+    /// it wins over any target named in a token request, so the AI
+    /// cannot point the CI check at a different, green repository.
+    ci_owner: Option<String>,
+    ci_repo: Option<String>,
+    ci_branch: Option<String>,
     confirmed: bool,
     closed: bool,
     created_at: i64,
@@ -137,10 +143,27 @@ struct TokenRecord {
 /// GitHub credential + endpoint, held only by the gateway process
 /// (design 9.5 layer 1). The token comes from the environment, never
 /// from an MCP call, and is never logged or returned.
+/// How pre-check 5 obtains CI status. Production (`from_env`) is
+/// always `Auto`: the gateway queries GitHub Actions itself and a
+/// commit token is refused when the status cannot be obtained
+/// (fail-closed). `CallerReported` exists only so unit tests that do
+/// not stand up a mock API keep the old fixture semantics; there is
+/// deliberately no environment variable or MCP argument that selects
+/// it, so an AI client cannot switch the check off.
+#[derive(Debug, Clone, PartialEq)]
+enum CiCheckMode {
+    Auto,
+    CallerReported,
+}
+
 #[derive(Debug, Clone)]
 struct GithubConfig {
     token: Option<String>,
     api_base: String,
+    /// Default CI lookup target from AI_GATEWAY_CI_REPO
+    /// ("owner/repo") + AI_GATEWAY_CI_BRANCH (default main).
+    ci_target: Option<(String, String, String)>,
+    ci_mode: CiCheckMode,
 }
 
 impl GithubConfig {
@@ -159,7 +182,26 @@ impl GithubConfig {
             .map(|b| b.trim().trim_end_matches('/').to_string())
             .filter(|b| !b.is_empty())
             .unwrap_or_else(|| "https://api.github.com".to_string());
-        Self { token, api_base }
+        let ci_branch = std::env::var("AI_GATEWAY_CI_BRANCH")
+            .ok()
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "main".to_string());
+        let ci_target = std::env::var("AI_GATEWAY_CI_REPO").ok().and_then(|raw| {
+            let mut parts = raw.trim().splitn(2, '/');
+            match (parts.next(), parts.next()) {
+                (Some(o), Some(r)) if !o.is_empty() && !r.is_empty() => {
+                    Some((o.to_string(), r.to_string(), ci_branch.clone()))
+                }
+                _ => None,
+            }
+        });
+        Self {
+            token,
+            api_base,
+            ci_target,
+            ci_mode: CiCheckMode::Auto,
+        }
     }
 }
 
@@ -174,7 +216,7 @@ struct Gateway {
     inner: Arc<Mutex<Inner>>,
 }
 
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 struct SessionDeclareParams {
     /// What this work session is trying to achieve.
     goal: String,
@@ -184,6 +226,17 @@ struct SessionDeclareParams {
     forbidden: Vec<String>,
     /// Base commit SHA the session starts from (latest main HEAD).
     base_sha: String,
+    /// Repository owner for the gateway's own CI status lookup
+    /// (pre-check 5). Bound to the session; a token request cannot
+    /// override it. Falls back to AI_GATEWAY_CI_REPO when omitted.
+    #[serde(default)]
+    github_owner: Option<String>,
+    /// Repository name for the CI status lookup.
+    #[serde(default)]
+    github_repo: Option<String>,
+    /// Branch whose Actions runs are checked (default: main).
+    #[serde(default)]
+    github_branch: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -239,9 +292,19 @@ struct TokenRequestParams {
     #[serde(default)]
     ci_failure_step: Option<String>,
     /// Explicit acknowledgement of the consecutive CI failure; must name
-    /// the step and state it is recognized (pre-check 5).
+    /// the failing workflow or step (as reported by the gateway's own
+    /// CI lookup) and state it is recognized (pre-check 5).
     #[serde(default)]
     ci_failure_ack: Option<String>,
+    /// CI lookup target, used only when the session did not declare
+    /// one. The verdict always comes from the gateway's own GitHub
+    /// Actions query, never from caller-reported failure counts.
+    #[serde(default)]
+    ci_owner: Option<String>,
+    #[serde(default)]
+    ci_repo: Option<String>,
+    #[serde(default)]
+    ci_branch: Option<String>,
     /// Approval id previously returned with an approval_required refusal
     /// and approved by the user via the local CLI.
     #[serde(default)]
@@ -560,7 +623,8 @@ impl Inner {
     fn load_session(&self, session_id: &str) -> Result<Option<Session>, String> {
         self.db
             .query_row(
-                "SELECT goal, scope_paths, forbidden, base_sha, state, created_at
+                "SELECT goal, scope_paths, forbidden, base_sha, state, created_at,
+                        ci_owner, ci_repo, ci_branch
                  FROM sessions WHERE id = ?1",
                 params![session_id],
                 |r| {
@@ -576,6 +640,9 @@ impl Inner {
                         confirmed: state == "CONFIRMED" || state == "CLOSED",
                         closed: state == "CLOSED",
                         created_at: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                        ci_owner: r.get(6)?,
+                        ci_repo: r.get(7)?,
+                        ci_branch: r.get(8)?,
                     })
                 },
             )
@@ -786,6 +853,9 @@ fn open_db(db_path: &str) -> anyhow::Result<Connection> {
     add_column("sessions", "confirmed_at", "INTEGER")?;
     add_column("sessions", "closed_at", "INTEGER")?;
     add_column("sessions", "updated_at", "INTEGER")?;
+    add_column("sessions", "ci_owner", "TEXT")?;
+    add_column("sessions", "ci_repo", "TEXT")?;
+    add_column("sessions", "ci_branch", "TEXT")?;
     add_column("tokens", "approved", "INTEGER NOT NULL DEFAULT 0")?;
     add_column("tokens", "approval_id", "TEXT")?;
     db.execute_batch(
@@ -877,6 +947,12 @@ impl Gateway {
             },
             "prechecks": ["forbidden_term", "deletion_or_move", "evidence_inheritance",
                           "policy_premise", "ci_consecutive_failure"],
+            "ci_check": {
+                "source": "gateway queries GitHub Actions itself; caller-reported counts are not trusted",
+                "target_precedence": "session declaration > token request > AI_GATEWAY_CI_REPO",
+                "default_target": inner.github.ci_target.as_ref().map(|(o, r, b)| format!("{o}/{r}@{b}")),
+                "lookup_failure_policy": "fail-closed: commit token refused with ci_status_unavailable",
+            },
             "approval_required_actions": APPROVAL_REQUIRED_ACTIONS,
             "approval_channel": "local CLI only (ai-gateway approve <approval_id>); no MCP approve tool",
             "rules_enabled": rules_enabled,
@@ -909,11 +985,17 @@ impl Gateway {
         }
         let forbidden: Vec<String> =
             p.forbidden.iter().filter_map(|s| normalize_path(s)).collect();
+        let clean = |v: Option<String>| {
+            v.map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
+        };
         let session = Session {
             goal: p.goal,
             scope_paths: scope,
             forbidden,
             base_sha: p.base_sha,
+            ci_owner: clean(p.github_owner),
+            ci_repo: clean(p.github_repo),
+            ci_branch: clean(p.github_branch),
             confirmed: false,
             closed: false,
             created_at: now,
@@ -925,15 +1007,18 @@ impl Gateway {
             inner.tx_begin()?;
             let id = inner.next_id("session", "sess")?;
             inner.db.execute(
-                "INSERT INTO sessions (id, goal, scope_paths, forbidden, base_sha, state, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'DECLARED', ?6, ?6)",
+                "INSERT INTO sessions (id, goal, scope_paths, forbidden, base_sha, state, created_at, updated_at, ci_owner, ci_repo, ci_branch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'DECLARED', ?6, ?6, ?7, ?8, ?9)",
                 params![
                     id,
                     session.goal,
                     serde_json::json!(session.scope_paths).to_string(),
                     serde_json::json!(session.forbidden).to_string(),
                     session.base_sha,
-                    now
+                    now,
+                    session.ci_owner,
+                    session.ci_repo,
+                    session.ci_branch
                 ],
             ).map_err(|e| e.to_string())?;
             inner.audit(
@@ -1208,27 +1293,127 @@ impl Gateway {
                     );
                 }
             }
-            // 5. Consecutive CI failure must be explicitly acknowledged.
-            if p.ci_consecutive_failures.unwrap_or(0) >= 2 {
-                let step = p.ci_failure_step.clone().unwrap_or_default();
-                let ack = p.ci_failure_ack.clone().unwrap_or_default();
-                let ack_lower = ack.to_lowercase();
-                let names_step = step.is_empty() || ack_lower.contains(&step.to_lowercase());
-                let recognizes = ack.contains("인지")
-                    || ack.contains("확인")
-                    || ack_lower.contains("acknowledge")
-                    || ack_lower.contains("aware");
-                if !(names_step && recognizes) {
+            // 5. Consecutive CI failure must be explicitly
+            // acknowledged. The gateway queries GitHub Actions
+            // itself; caller-reported counts are audit context only
+            // and never override the lookup (audit proposal 1).
+            let ack = p.ci_failure_ack.clone().unwrap_or_default();
+            if inner.github.ci_mode == CiCheckMode::CallerReported {
+                // Unit-test-only path (no env/MCP switch reaches it):
+                // keep the original fixture semantics.
+                if p.ci_consecutive_failures.unwrap_or(0) >= 2 {
+                    let step = p.ci_failure_step.clone().unwrap_or_default();
+                    let names_step = step.is_empty()
+                        || ack.to_lowercase().contains(&step.to_lowercase());
+                    if !(names_step && ack_recognizes(&ack)) {
+                        return inner.reject_token_request_detail(
+                            now, &p, "ci_failure_unacknowledged",
+                            "the same CI step has failed consecutively; acknowledge the \
+                             failing step explicitly before a new commit token",
+                            serde_json::json!({
+                                "check": "ci_consecutive_failure",
+                                "step": step,
+                                "consecutive_failures": p.ci_consecutive_failures,
+                                "source": "caller_reported",
+                            }),
+                        );
+                    }
+                }
+            } else {
+                // Target precedence: session declaration (bound at
+                // declare time) > token request > AI_GATEWAY_CI_REPO.
+                let clean = |v: &Option<String>| {
+                    v.clone()
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                };
+                let target = match (clean(&session.ci_owner), clean(&session.ci_repo)) {
+                    (Some(o), Some(r)) => Some((
+                        o,
+                        r,
+                        clean(&session.ci_branch).unwrap_or_else(|| "main".into()),
+                    )),
+                    _ => match (clean(&p.ci_owner), clean(&p.ci_repo)) {
+                        (Some(o), Some(r)) => Some((
+                            o,
+                            r,
+                            clean(&p.ci_branch).unwrap_or_else(|| "main".into()),
+                        )),
+                        _ => inner.github.ci_target.clone(),
+                    },
+                };
+                let Some((owner, repo, branch)) = target else {
                     return inner.reject_token_request_detail(
-                        now, &p, "ci_failure_unacknowledged",
-                        "the same CI step has failed consecutively; acknowledge the \
-                         failing step explicitly before a new commit token",
+                        now, &p, "ci_status_unavailable",
+                        "no CI lookup target: declare github_owner/github_repo in \
+                         session_declare, pass ci_owner/ci_repo, or set \
+                         AI_GATEWAY_CI_REPO; commit tokens are refused while CI \
+                         status is unknown (fail-closed)",
                         serde_json::json!({
                             "check": "ci_consecutive_failure",
-                            "step": step,
-                            "consecutive_failures": p.ci_consecutive_failures,
+                            "source": "gateway_api",
+                            "lookup_error": "no_target",
                         }),
                     );
+                };
+                if !(valid_repo_part(&owner) && valid_repo_part(&repo) && valid_branch(&branch))
+                {
+                    return inner.reject_token_request_detail(
+                        now, &p, "ci_status_unavailable",
+                        "CI lookup target is not a valid owner/repo/branch; \
+                         commit tokens are refused while CI status is unknown \
+                         (fail-closed)",
+                        serde_json::json!({
+                            "check": "ci_consecutive_failure",
+                            "source": "gateway_api",
+                            "lookup_error": "invalid_target",
+                        }),
+                    );
+                }
+                match ci_failure_streaks(&inner.github, &owner, &repo, &branch) {
+                    Err(e) => {
+                        return inner.reject_token_request_detail(
+                            now, &p, "ci_status_unavailable",
+                            "gateway could not query GitHub Actions; commit tokens \
+                             are refused while CI status is unknown (fail-closed). \
+                             Retry, or check AI_GATEWAY_GITHUB_TOKEN / network",
+                            serde_json::json!({
+                                "check": "ci_consecutive_failure",
+                                "source": "gateway_api",
+                                "lookup_target": format!("{owner}/{repo}@{branch}"),
+                                "lookup_error": e,
+                                "caller_reported_failures": p.ci_consecutive_failures,
+                            }),
+                        );
+                    }
+                    Ok(streaks) => {
+                        for streak in &streaks {
+                            let ack_lower = ack.to_lowercase();
+                            let names_it = ack_lower.contains(&streak.workflow.to_lowercase())
+                                || streak
+                                    .failed_steps
+                                    .iter()
+                                    .any(|step| ack_lower.contains(&step.to_lowercase()));
+                            if !(names_it && ack_recognizes(&ack)) {
+                                return inner.reject_token_request_detail(
+                                    now, &p, "ci_failure_unacknowledged",
+                                    "gateway CI lookup found a workflow failing \
+                                     consecutively; acknowledge the failing workflow \
+                                     or step explicitly before a new commit token",
+                                    serde_json::json!({
+                                        "check": "ci_consecutive_failure",
+                                        "source": "gateway_api",
+                                        "lookup_target": format!("{owner}/{repo}@{branch}"),
+                                        "workflow": streak.workflow,
+                                        "step": streak.failed_steps.first().cloned().unwrap_or_default(),
+                                        "failed_steps": streak.failed_steps,
+                                        "consecutive_failures": streak.consecutive_failures,
+                                        "caller_reported_failures": p.ci_consecutive_failures,
+                                    }),
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1516,6 +1701,183 @@ fn valid_branch(s: &str) -> bool {
 struct GithubError {
     status: Option<u16>,
     message: String,
+}
+
+// ---- Pre-check 5 (0.4.0): gateway-side CI status lookup ----
+//
+// Audit finding (byeolmuri-history-audit, proposal 1): when the
+// consecutive-failure check trusted caller-supplied counts, the AI
+// could bypass it by simply omitting them. The gateway now queries
+// GitHub Actions itself. Caller-reported ci_consecutive_failures /
+// ci_failure_step are kept only as audit context; when they disagree
+// with the lookup, the lookup wins.
+//
+// Verdict rule: per workflow, look at the most recent completed runs
+// on the branch (newest first). `failure` / `timed_out` /
+// `startup_failure` count toward the streak; `cancelled` / `skipped`
+/// / `neutral` are transparent (superseded runs say nothing about
+/// health); `success` breaks the streak. A streak of 2+ in any
+/// workflow requires an acknowledgement naming that workflow or one
+/// of its failed steps (fetched from the latest failed run's jobs).
+//
+// Failure policy (fail-closed): no lookup target, an invalid target,
+// or a failed query (network, HTTP error, rate limit) refuses the
+// commit token with `ci_status_unavailable`. Rationale: the check
+// exists because unacknowledged red CI accumulated for days; letting
+// "unknown" pass would reopen exactly that hole, and the remedy is
+// cheap (declare the repository, set AI_GATEWAY_CI_REPO, or retry).
+// Only commit tokens are gated; read/issue actions are unaffected,
+// and a token already issued is not revoked by a later outage.
+
+struct CiStreak {
+    workflow: String,
+    consecutive_failures: i64,
+    failed_steps: Vec<String>,
+}
+
+fn percent_encode(v: &str) -> String {
+    let mut out = String::new();
+    for b in v.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// One unauthenticated-or-authenticated GET against the Actions API.
+/// The credential, when configured, is sent only as a header and is
+/// never included in errors, responses, or the audit log. Without a
+/// credential this still works for public repositories.
+fn ci_api_get(
+    config: &GithubConfig,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+    let url = format!("{}{}", config.api_base, path);
+    let mut req = agent
+        .get(&url)
+        .set("Accept", "application/vnd.github+json")
+        .set("X-GitHub-Api-Version", "2022-11-28")
+        .set("User-Agent", "ai-gateway");
+    if let Some(token) = &config.token {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    match req.call() {
+        Ok(resp) => resp
+            .into_json()
+            .map_err(|_| "GitHub Actions response was not valid JSON".to_string()),
+        Err(ureq::Error::Status(code, _)) => {
+            Err(format!("GitHub Actions lookup returned HTTP {code}"))
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format!("GitHub Actions lookup transport error: {}", t.kind()))
+        }
+    }
+}
+
+/// Query recent completed runs and compute per-workflow failure
+/// streaks. Err means "status unknown" and the caller refuses
+/// fail-closed; Ok(vec![]) means no workflow is on a 2+ streak.
+fn ci_failure_streaks(
+    config: &GithubConfig,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Result<Vec<CiStreak>, String> {
+    let path = format!(
+        "/repos/{owner}/{repo}/actions/runs?branch={}&status=completed&per_page=50",
+        percent_encode(branch)
+    );
+    let body = ci_api_get(config, &path)?;
+    let runs = body["workflow_runs"]
+        .as_array()
+        .ok_or("GitHub Actions response had no workflow_runs")?;
+    // Preserve first-seen (newest) workflow order.
+    let mut order: Vec<String> = Vec::new();
+    let mut streaks: std::collections::HashMap<String, (i64, bool, Option<i64>)> =
+        std::collections::HashMap::new();
+    for run in runs {
+        if run["status"].as_str() != Some("completed") {
+            continue;
+        }
+        if let Some(b) = run["head_branch"].as_str() {
+            if b != branch {
+                continue;
+            }
+        }
+        let workflow = run["name"].as_str().unwrap_or("(unnamed workflow)").to_string();
+        if !streaks.contains_key(&workflow) {
+            order.push(workflow.clone());
+            streaks.insert(workflow.clone(), (0, false, None));
+        }
+        let entry = streaks.get_mut(&workflow).unwrap();
+        if entry.1 {
+            continue; // streak already broken by a success
+        }
+        match run["conclusion"].as_str() {
+            Some("failure") | Some("timed_out") | Some("startup_failure") => {
+                entry.0 += 1;
+                if entry.2.is_none() {
+                    entry.2 = run["id"].as_i64();
+                }
+            }
+            Some("success") => entry.1 = true,
+            _ => {} // cancelled/skipped/neutral: transparent
+        }
+    }
+    let mut out = Vec::new();
+    for workflow in order {
+        let (count, _, latest_failed_run) = streaks[&workflow];
+        if count < 2 {
+            continue;
+        }
+        // Best-effort failed-step names from the latest failed run,
+        // so the acknowledgement can name a step (the 별무리 fixture
+        // shape). A jobs lookup failure does not change the verdict:
+        // naming the workflow is always sufficient.
+        let mut failed_steps: Vec<String> = Vec::new();
+        if let Some(run_id) = latest_failed_run {
+            let jobs_path =
+                format!("/repos/{owner}/{repo}/actions/runs/{run_id}/jobs?per_page=100");
+            if let Ok(jobs_body) = ci_api_get(config, &jobs_path) {
+                if let Some(jobs) = jobs_body["jobs"].as_array() {
+                    for job in jobs {
+                        if let Some(steps) = job["steps"].as_array() {
+                            for step in steps {
+                                if step["conclusion"].as_str() == Some("failure") {
+                                    if let Some(name) = step["name"].as_str() {
+                                        if !failed_steps.iter().any(|n| n == name) {
+                                            failed_steps.push(name.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(CiStreak {
+            workflow,
+            consecutive_failures: count,
+            failed_steps,
+        });
+    }
+    Ok(out)
+}
+
+fn ack_recognizes(ack: &str) -> bool {
+    let lower = ack.to_lowercase();
+    ack.contains("인지")
+        || ack.contains("확인")
+        || lower.contains("acknowledge")
+        || lower.contains("aware")
 }
 
 struct GithubClient {
@@ -3063,7 +3425,22 @@ mod tests {
     const SHA: &str = "01dacbfc2dd1cf17bc81ca3a62dd809a1299d9f8";
 
     fn gateway() -> Gateway {
-        Gateway::open(":memory:").unwrap()
+        gateway_at(":memory:")
+    }
+
+    fn gateway_at(db: &str) -> Gateway {
+        // CallerReported keeps pre-0.4.0 fixture semantics without a
+        // mock API; production from_env is always Auto.
+        Gateway::open_with_config(
+            db,
+            GithubConfig {
+                token: None,
+                api_base: "http://127.0.0.1:9".into(),
+                ci_target: None,
+                ci_mode: CiCheckMode::CallerReported,
+            },
+        )
+        .unwrap()
     }
 
     fn declare(g: &Gateway) -> String {
@@ -3073,6 +3450,7 @@ mod tests {
                 scope_paths: vec!["src".into(), "README.md".into()],
                 forbidden: vec!["src/secret".into()],
                 base_sha: SHA.into(),
+                ..Default::default()
             },
             NOW,
         );
@@ -3361,7 +3739,7 @@ mod tests {
     fn fixture2_deletion_needs_cli_approval_then_issues() {
         // 별무리 pattern 8: unapproved structure/data removal.
         let db = temp_db();
-        let g = Gateway::open(&db).unwrap();
+        let g = gateway_at(&db);
         let id = confirmed(&g);
         let v = g.request_token(commit_params(&id), NOW);
         assert_eq!(v["verdict"], "ISSUED", "normal commit first: {v}");
@@ -3468,7 +3846,7 @@ mod tests {
     #[test]
     fn rules_change_only_via_cli_and_are_audited() {
         let db = temp_db();
-        let g = Gateway::open(&db).unwrap();
+        let g = gateway_at(&db);
         let id = confirmed(&g);
         // No MCP tool exposes approve/rule-edit.
         let tools = g.status()["tools"].to_string();
@@ -3515,6 +3893,7 @@ mod tests {
                 scope_paths: vec!["src".into()],
                 forbidden: vec![],
                 base_sha: SHA.into(),
+                ..Default::default()
             },
             NOW,
         );
@@ -3531,6 +3910,26 @@ mod tests {
         fail_update_ref: bool,
         issue_state: String,
         blob_count: usize,
+        /// (HTTP status, body) for GET .../actions/runs...
+        ci_runs: (u16, serde_json::Value),
+        /// Body for GET .../actions/runs/{id}/jobs...
+        ci_jobs: serde_json::Value,
+    }
+
+    fn ci_runs_json(runs: &[(&str, &str)]) -> serde_json::Value {
+        // (workflow name, conclusion), newest first.
+        serde_json::json!({
+            "total_count": runs.len(),
+            "workflow_runs": runs.iter().enumerate().map(|(i, (name, conclusion))| {
+                serde_json::json!({
+                    "id": 1000 - i as i64,
+                    "name": name,
+                    "status": "completed",
+                    "conclusion": conclusion,
+                    "head_branch": "main",
+                })
+            }).collect::<Vec<_>>(),
+        })
     }
 
     struct MockGithub {
@@ -3548,6 +3947,8 @@ mod tests {
             fail_update_ref: false,
             issue_state: "open".to_string(),
             blob_count: 0,
+            ci_runs: (200, ci_runs_json(&[("Native CI", "success")])),
+            ci_jobs: serde_json::json!({"jobs": []}),
         }));
         let shared = state.clone();
         std::thread::spawn(move || {
@@ -3606,7 +4007,11 @@ mod tests {
                     let mut st = shared.lock().unwrap();
                     st.requests
                         .push((method.clone(), path.clone(), auth, body.clone()));
-                    if method == "GET" && path.contains("/git/ref/heads/") {
+                    if method == "GET" && path.contains("/actions/runs/") && path.contains("/jobs") {
+                        (200, st.ci_jobs.clone())
+                    } else if method == "GET" && path.contains("/actions/runs") {
+                        st.ci_runs.clone()
+                    } else if method == "GET" && path.contains("/git/ref/heads/") {
                         (200, serde_json::json!({"object": {"sha": st.head}}))
                     } else if method == "GET" && path.contains("/git/commits/") {
                         (200, serde_json::json!({"tree": {"sha": "tree-base"}}))
@@ -3664,6 +4069,12 @@ mod tests {
             GithubConfig {
                 token: token.map(|t| t.to_string()),
                 api_base: mock.base.clone(),
+                ci_target: Some((
+                    "ThunderstrikerAsterism".into(),
+                    "ai-gateway".into(),
+                    "main".into(),
+                )),
+                ci_mode: CiCheckMode::Auto,
             },
         )
         .unwrap()
@@ -3745,7 +4156,17 @@ mod tests {
         let v = g.exec_github_commit(exec_commit_params(&id, &token, None), NOW);
         assert_eq!(v["code"], "github_token_missing", "{v}");
         assert_eq!(v["token_burned"], false);
-        assert!(mock.state.lock().unwrap().requests.is_empty());
+        // Only the unauthenticated CI lookup happened (public-repo
+        // read); no write call was attempted without a credential.
+        assert!(mock
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|(m, path, auth, _)| m == "GET"
+                && path.contains("/actions/runs")
+                && auth.is_empty()));
         // Token is still usable.
         let v = consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW);
         assert_eq!(v["verdict"], "CONSUMED");
@@ -3785,7 +4206,14 @@ mod tests {
         let v = g.exec_github_commit(p, NOW);
         assert_eq!(v["code"], "approval_required", "{v}");
         assert_eq!(v["token_burned"], false);
-        assert!(mock.state.lock().unwrap().requests.is_empty());
+        // No GitHub write call happened; only CI lookups at issuance.
+        assert!(mock
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|(m, path, _, _)| m == "GET" && path.contains("/actions/runs")));
     }
 
     #[test]
@@ -3902,12 +4330,12 @@ mod tests {
     fn session_and_token_survive_restart() {
         let db = temp_db();
         let id = {
-            let g = Gateway::open(&db).unwrap();
+            let g = gateway_at(&db);
             declare(&g)
         };
         // New process: confirm the session declared by the old one.
         let token = {
-            let g = Gateway::open(&db).unwrap();
+            let g = gateway_at(&db);
             let v = g.confirm(
                 InstructionConfirmParams {
                     session_id: id.clone(),
@@ -3921,7 +4349,7 @@ mod tests {
             v["token"].as_str().unwrap().to_string()
         };
         // Another new process: consume, then reuse must be refused.
-        let g = Gateway::open(&db).unwrap();
+        let g = gateway_at(&db);
         let v = consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW);
         assert_eq!(v["verdict"], "CONSUMED", "{v}");
         let v = consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW);
@@ -3941,7 +4369,7 @@ mod tests {
     fn expired_token_and_session_refused_after_restart() {
         let db = temp_db();
         let (id, token) = {
-            let g = Gateway::open(&db).unwrap();
+            let g = gateway_at(&db);
             let id = confirmed(&g);
             let v = g.request_token(
                 TokenRequestParams {
@@ -3958,7 +4386,7 @@ mod tests {
             assert_eq!(v["verdict"], "ISSUED", "{v}");
             (id, v["token"].as_str().unwrap().to_string())
         };
-        let g = Gateway::open(&db).unwrap();
+        let g = gateway_at(&db);
         let v = consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW + 2);
         assert_eq!(v["code"], "token_expired", "{v}");
         // Session itself expires after SESSION_TTL_SECONDS.
@@ -3981,7 +4409,7 @@ mod tests {
     fn concurrent_processes_cannot_both_spend_one_token() {
         let db = temp_db();
         let (id, token) = {
-            let g = Gateway::open(&db).unwrap();
+            let g = gateway_at(&db);
             let id = confirmed(&g);
             let v = request(&g, &id, "commit", vec!["src/main.rs"]);
             (id, v["token"].as_str().unwrap().to_string())
@@ -3990,7 +4418,7 @@ mod tests {
         for _ in 0..2 {
             let (db, id, token) = (db.clone(), id.clone(), token.clone());
             handles.push(std::thread::spawn(move || {
-                let g = Gateway::open(&db).unwrap();
+                let g = gateway_at(&db);
                 consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW)
             }));
         }
@@ -4033,7 +4461,7 @@ mod tests {
             )
             .unwrap();
         }
-        let g = Gateway::open(&db).unwrap();
+        let g = gateway_at(&db);
         // The pre-existing session is confirmable after migration...
         let v = g.confirm(
             InstructionConfirmParams {
@@ -4135,7 +4563,7 @@ mod tests {
         // 실제 바이너리를 파이프로 실행(AI 셸 방식)하면 거부되고
         // 상태가 바뀌지 않아야 한다.
         let db = temp_db();
-        let g = Gateway::open(&db).unwrap();
+        let g = gateway_at(&db);
         let id = confirmed(&g);
         let v = g.request_token(
             TokenRequestParams {
@@ -4200,7 +4628,7 @@ mod tests {
     #[test]
     fn confirmation_mismatch_does_not_approve_or_change_rules() {
         let db = temp_db();
-        let g = Gateway::open(&db).unwrap();
+        let g = gateway_at(&db);
         let id = confirmed(&g);
         let v = g.request_token(
             TokenRequestParams {
@@ -4243,5 +4671,204 @@ mod tests {
         let rules = cli_rule_edit_confirmed(&db, &["list".into()], NOW, None).unwrap();
         assert!(rules.contains("새금지"), "{rules}");
         let _ = std::fs::remove_file(&db);
+    }
+
+    // ---- 0.4.0: gateway-side CI lookup (audit proposal 1) ----
+
+    fn set_ci(mock: &MockGithub, runs: &[(&str, &str)], failed_steps: &[&str]) {
+        let mut st = mock.state.lock().unwrap();
+        st.ci_runs = (200, ci_runs_json(runs));
+        st.ci_jobs = serde_json::json!({"jobs": [{
+            "name": "native",
+            "steps": failed_steps.iter().map(|n| serde_json::json!({
+                "name": n, "conclusion": "failure",
+            })).collect::<Vec<_>>(),
+        }]});
+    }
+
+    #[test]
+    fn ci_lookup_detects_consecutive_failure_and_ack_issues() {
+        // 별무리 Native CI #330/#331 shape, now seen by the gateway
+        // itself instead of reported by the caller.
+        let mock = mock_github(SHA);
+        set_ci(
+            &mock,
+            &[("Native CI", "failure"), ("Native CI", "failure"), ("Native CI", "success")],
+            &["Run existing native workbook boundary checks"],
+        );
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        let v = g.request_token(commit_params(&id), NOW);
+        assert_eq!(v["code"], "ci_failure_unacknowledged", "{v}");
+        assert_eq!(v["source"], "gateway_api");
+        assert_eq!(v["workflow"], "Native CI");
+        assert_eq!(v["consecutive_failures"], 2);
+        assert_eq!(
+            v["failed_steps"][0],
+            "Run existing native workbook boundary checks"
+        );
+        // Vague ack naming neither workflow nor step: still refused.
+        let mut p = commit_params(&id);
+        p.ci_failure_ack = Some("인지하고 있음".into());
+        assert_eq!(g.request_token(p, NOW)["code"], "ci_failure_unacknowledged");
+        // Ack naming the failed step: issued.
+        let mut p = commit_params(&id);
+        p.ci_failure_ack =
+            Some("Run existing native workbook boundary checks 연속 실패 인지".into());
+        assert_eq!(g.request_token(p, NOW)["verdict"], "ISSUED");
+        // Ack naming the workflow also works.
+        let mut p = commit_params(&id);
+        p.ci_failure_ack = Some("Native CI 연속 실패 확인, 원인 조사 중".into());
+        assert_eq!(g.request_token(p, NOW)["verdict"], "ISSUED");
+        // Credential never reaches the audit log.
+        let inner = g.inner.lock().unwrap();
+        let mut stmt = inner
+            .db
+            .prepare("SELECT COALESCE(detail_json,'') FROM audit_log")
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(rows.iter().all(|r| !r.contains("ghp_test_secret")));
+    }
+
+    #[test]
+    fn ci_lookup_catches_caller_hiding_failures() {
+        // The bypass the audit flagged: caller reports 0 failures /
+        // omits the fields entirely. The gateway lookup still sees
+        // the streak.
+        let mock = mock_github(SHA);
+        set_ci(
+            &mock,
+            &[("Native CI", "failure"), ("Native CI", "timed_out")],
+            &[],
+        );
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let id = confirmed(&g);
+        let mut p = commit_params(&id);
+        p.ci_consecutive_failures = Some(0);
+        p.ci_failure_step = Some("all green".into());
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["code"], "ci_failure_unacknowledged", "{v}");
+        assert_eq!(v["caller_reported_failures"], 0);
+        // Unauthenticated lookup was used (public repository).
+        assert!(mock
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|(_, _, auth, _)| auth.is_empty()));
+    }
+
+    #[test]
+    fn ci_lookup_green_overrides_caller_claimed_failures() {
+        // Disagreement resolves to the gateway: a stale caller claim
+        // does not block when Actions is actually green, and a
+        // success breaks the streak (cancelled is transparent).
+        let mock = mock_github(SHA);
+        set_ci(
+            &mock,
+            &[
+                ("Native CI", "cancelled"),
+                ("Native CI", "success"),
+                ("Native CI", "failure"),
+                ("Native CI", "failure"),
+            ],
+            &[],
+        );
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        let mut p = commit_params(&id);
+        p.ci_consecutive_failures = Some(5);
+        p.ci_failure_step = Some("native workbook boundary checks".into());
+        assert_eq!(g.request_token(p, NOW)["verdict"], "ISSUED");
+    }
+
+    #[test]
+    fn ci_lookup_failure_is_fail_closed() {
+        let mock = mock_github(SHA);
+        mock.state.lock().unwrap().ci_runs =
+            (403, serde_json::json!({"message": "rate limited"}));
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        // Even a full acknowledgement cannot substitute for unknown
+        // status; the code distinguishes it from unacknowledged red.
+        let mut p = commit_params(&id);
+        p.ci_failure_ack = Some("Native CI 연속 실패 인지".into());
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["code"], "ci_status_unavailable", "{v}");
+        assert!(v["lookup_error"].as_str().unwrap().contains("403"), "{v}");
+        assert_eq!(audit_count(&g, "token_request", "ISSUED"), 0);
+    }
+
+    #[test]
+    fn ci_lookup_without_target_is_fail_closed() {
+        // Omitting every target must not bypass the check.
+        let mock = mock_github(SHA);
+        let g = Gateway::open_with_config(
+            ":memory:",
+            GithubConfig {
+                token: None,
+                api_base: mock.base.clone(),
+                ci_target: None,
+                ci_mode: CiCheckMode::Auto,
+            },
+        )
+        .unwrap();
+        let id = confirmed(&g);
+        let v = g.request_token(commit_params(&id), NOW);
+        assert_eq!(v["code"], "ci_status_unavailable", "{v}");
+        assert_eq!(v["lookup_error"], "no_target");
+        // Naming the target in the token request resolves it.
+        let mut p = commit_params(&id);
+        p.ci_owner = Some("ThunderstrikerAsterism".into());
+        p.ci_repo = Some("ai-gateway".into());
+        assert_eq!(g.request_token(p, NOW)["verdict"], "ISSUED");
+    }
+
+    #[test]
+    fn ci_session_target_wins_over_token_request_target() {
+        // A session bound to a red repository cannot be redirected
+        // to a green one at token time.
+        let mock = mock_github(SHA);
+        set_ci(
+            &mock,
+            &[("Native CI", "failure"), ("Native CI", "failure")],
+            &[],
+        );
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let v = g.declare(
+            SessionDeclareParams {
+                goal: "ci target binding".into(),
+                scope_paths: vec!["src".into()],
+                forbidden: vec![],
+                base_sha: SHA.into(),
+                github_owner: Some("ThunderstrikerAsterism".into()),
+                github_repo: Some("7f3c9a82e6d14b50".into()),
+                github_branch: Some("main".into()),
+            },
+            NOW,
+        );
+        let id = v["session_id"].as_str().unwrap().to_string();
+        let v = g.confirm(
+            InstructionConfirmParams {
+                session_id: id.clone(),
+                restated_constraints: "승인 없는 폐기 금지, 증거는 SHA에 묶는다".into(),
+            },
+            NOW,
+        );
+        assert_eq!(v["verdict"], "CONFIRMED", "{v}");
+        let mut p = commit_params(&id);
+        p.ci_owner = Some("someone".into());
+        p.ci_repo = Some("green-repo".into());
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["code"], "ci_failure_unacknowledged", "{v}");
+        assert_eq!(
+            v["lookup_target"],
+            "ThunderstrikerAsterism/7f3c9a82e6d14b50@main"
+        );
     }
 }

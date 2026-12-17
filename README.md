@@ -1,4 +1,4 @@
-# ai-gateway (M3, 0.3.2)
+# ai-gateway (M3, 0.4.0)
 
 AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9절
 (`ai-orchestration-design.md`, 저장소 밖 로컬 목표 폴더에 있음).
@@ -9,7 +9,9 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
 ## 도구 (MCP, AI가 호출하는 표면)
 
 - `gateway_status` — 버전·마일스톤·세션/토큰 수·규칙 수·승인 대기 수·감사 로그 행 수
-- `session_declare(goal, scope_paths, forbidden, base_sha)` — 세션 선언, 핵심 제약 5개 주입
+- `session_declare(goal, scope_paths, forbidden, base_sha, github_owner?, github_repo?, github_branch?)`
+  — 세션 선언, 핵심 제약 5개 주입. github_*를 주면 CI 조회 대상이 세션에
+  묶여 토큰 요청에서 다른 저장소로 바꿀 수 없다
 - `instruction_confirm(session_id, restated_constraints)` — 승인 규칙과 증거/SHA 규칙을
   되풀이해야 CONFIRMED. 확인된 세션만 토큰을 받을 수 있다
 - `token_request(session_id, action, paths, reason, base_sha, ...)` — 행동별 1회용 토큰
@@ -36,7 +38,8 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
 
 검사 입력은 `token_request`의 `commit_message` / `change_summary` / `paths` /
 `deleted_paths` / `renamed_paths` / `policy_refs` / `existing_paths` /
-`ci_consecutive_failures` / `ci_failure_step` / `ci_failure_ack`다.
+`ci_failure_ack`다. `ci_consecutive_failures` / `ci_failure_step`는 이제
+판정에 쓰이지 않고 감사 맥락으로만 기록된다(아래 5번).
 
 1. **금지 용어** (`forbidden_term`) — 커밋 텍스트를 rules 테이블의 금지 용어와 대조.
    기본값은 별무리 사례(반도허브, BANDO-HUB, BANDO HUB, 공장 운임, 출고 운임).
@@ -48,8 +51,24 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
 4. **정책 전제 대조** (`policy_premise_mismatch`) — `policy_refs`가
    `existing_paths`에 실제로 있는지 대조. 지금은 호출자가 준 목록 기준이며,
    실제 저장소 스캔 연동은 후속이다
-5. **연속 CI 실패 확인** (`ci_failure_unacknowledged`) — 같은 단계 2회 이상
-   연속 실패면, 단계명을 명시한 인지 확인 문구 없이는 거부
+5. **연속 CI 실패 확인** (`ci_failure_unacknowledged`, 0.4.0부터 게이트가
+   직접 조회) — 게이트가 GitHub Actions 실행 이력을 직접 조회해 워크플로별
+   연속 실패를 판정한다. 호출자가 실패 횟수를 누락하거나 0으로 신고해도
+   우회되지 않고, 호출자 신고와 조회 결과가 다르면 조회 결과가 우선한다.
+   조회 대상 우선순위: 세션 선언의 `github_owner/github_repo/github_branch`
+   > 토큰 요청의 `ci_owner/ci_repo/ci_branch` > 환경변수
+   `AI_GATEWAY_CI_REPO`(`owner/repo`)·`AI_GATEWAY_CI_BRANCH`(기본 main).
+   판정: 브랜치의 최근 완료 실행(최신순)에서 워크플로별로
+   failure/timed_out/startup_failure가 연속 2회 이상이면(cancelled/
+   skipped/neutral은 투명하게 건너뛰고 success가 연속을 끊는다), 그
+   워크플로명 또는 실패 단계명(최신 실패 실행의 jobs에서 조회)을 명시한
+   인지 확인 문구 없이는 거부한다. 인증은 `AI_GATEWAY_GITHUB_TOKEN`이
+   있으면 쓰고 없으면 무인증으로 조회한다(공개 저장소). 조회 대상이
+   없거나 조회가 실패하면 `ci_status_unavailable`로 거부한다
+   (fail-closed: 상태를 모르는 채 통과시키면 연속 실패 방치라는 원래
+   구멍이 다시 열리고, 해소 비용은 저장소 선언·환경변수 설정·재시도로
+   싸다. commit 토큰만 막히고 이미 발급된 토큰은 취소되지 않는다).
+   토큰 값은 응답·감사 로그에 남지 않는다
 
 강한 검사(1·3·4·5)는 승인 게이트보다 먼저 실행된다. 사용자 승인이 금지 용어나
 증거 승계를 덮어주지는 않는다.
@@ -104,14 +123,15 @@ stdout이 모두 TTY가 아니면 거부하고, 대화형이어도 승인 대상
   승인 소진과 토큰 소진은 조건부 UPDATE 트랜잭션이라, 같은 DB를 보는
   게이트 프로세스가 여럿이어도 토큰 1회 사용이 깨지지 않는다
 
-검증: `cargo build` 경고 0, `cargo test` 33개 통과(M1/M2/M3 케이스 +
+검증: `cargo build` 경고 0, `cargo test` 39개 통과(M1/M2/M3 케이스 +
 재시작 후 세션·토큰 유지, 만료 거부, 동시 프로세스 토큰 1회 사용,
 구 스키마 DB 마이그레이션, 빈 GitHub 토큰=없음 취급, 비대화형
-approve/rule-edit 거부, 확인 문구 불일치 시 미승인). stdio 스모크에서
-선언→확인→발급→금지 용어 거부→삭제 승인 요구가 이어지고, 비대화형
-approve가 거부되며 승인 대기가 유지되는 것을 확인했다. PTY 스모크에서
-대화형 승인 요약 표시, 잘못된 확인 문구 거부, 올바른 문구 승인도
-확인했다.
+approve/rule-edit 거부, 확인 문구 불일치 시 미승인, 0.4.0 CI 자동 조회:
+연속 실패 감지 거부·단계명/워크플로명 인지 후 발급, 호출자가 0으로
+숨겨도 감지, 조회가 초록이면 호출자 신고보다 우선, 조회 실패·대상
+없음 시 `ci_status_unavailable` fail-closed, 세션 대상이 토큰 요청
+대상을 이김). 목 GitHub 서버 기반이다. 실클라이언트에서 0.4.0 CI
+조회가 동작하는지는 아직 NOT_VERIFIED다.
 실클라이언트: 2026-12-17 Codex 0.172.0 재검증(기준 `83ac982`, 0.3.1)에서
 연결 9도구, 선언(sess-2), 다음 턴 확인 CONFIRMED·정상 발급 ISSUED,
 금지 용어 거부, 삭제 승인 전 거부→승인 후 발급까지 PASS였고 턴 간
@@ -173,5 +193,10 @@ stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. 
 - 2주 실사용 측정: 거부 횟수·사유 분포, 우회 시도, 불편 지점 보고
 - 정책 전제 대조의 실제 저장소 스캔 연동, 지침 조각 해시 묶기
 - 0.3.2 승인 채널 수정 실클라이언트 재검증 (비대화형 거부 + 대화형
-  승인 확인), Muse Code/Claude Code 연결 검증
-  (절차·실측 기록은 docs/client-verification.md)
+  승인 확인), 0.4.0 CI 자동 조회 실클라이언트 재검증(세션에
+  github_owner/github_repo 선언 또는 AI_GATEWAY_CI_REPO 설정 후
+  연속 실패 저장소에서 거부·인지 후 발급 확인), Muse Code/Claude
+  Code 연결 검증 (절차·실측 기록은 docs/client-verification.md)
+- 감사 보고서 제안 2순위부터: 검사 실행 진입점 주기 감사, 정책 전제
+  실제 저장소 스캔, 증거 원본 위치 등록 강제, 커밋 마커-변경 종류
+  일치 검사
