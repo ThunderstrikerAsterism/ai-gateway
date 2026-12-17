@@ -2,7 +2,7 @@
 name = "ai-gateway"
 version = "0.1.0"
 edition = "2021"
-description = "AI orchestration gateway: MCP passage between user, AI, and GitHub (M0 skeleton)"
+description = "AI orchestration gateway: MCP passage between user, AI, and GitHub (M1 tokens + audit log)"
 
 [dependencies]
 rmcp = { version = "3", features = ["server", "transport-io"] }
@@ -10,3 +10,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
+getrandom = "0.3"
