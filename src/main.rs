@@ -7,7 +7,11 @@
 //! and a user-only approval CLI (`ai-gateway approve <id>`, plus
 //! `rule-edit`); the MCP surface exposes no approve/rule-edit tool, so
 //! the AI cannot approve itself or weaken the rules. Audit-log write
-//! failure is fail-closed.
+//! failure is fail-closed. Real-client use showed an AI shell can run
+//! the CLI binary itself when the command is pasted into the client,
+//! so mutating CLI commands additionally require an interactive
+//! terminal (stdin and stdout both TTYs) and a typed confirmation
+//! phrase; non-interactive execution is refused.
 //!
 //! M3 adds the write proxy itself (design 9.2, 9.5):
 //! - `github_commit`, `github_issue_comment`, `github_issue_close`,
@@ -2593,21 +2597,130 @@ fn cli_audit(
     Ok(())
 }
 
-/// Approve one pending approval request. Returns a human summary.
-fn cli_approve(db_path: &str, approval_id: &str, now: i64) -> anyhow::Result<String> {
-    let mut db = open_db(db_path)?;
-    let row: Option<(String, String, String, i64)> = db
+/// Mutating CLI commands are user-only in a stronger sense than "not
+/// an MCP tool": real-client use (2026-12-17, Codex) showed that when
+/// the user pastes the approve command into the AI client instead of
+/// a terminal, the AI's own shell runs the binary and approves
+/// itself. So `approve` and mutating `rule-edit` refuse to run unless
+/// stdin AND stdout are interactive terminals, and then still require
+/// the user to type a confirmation phrase shown in the summary.
+/// There is deliberately no flag or environment variable that skips
+/// either check. Read-only commands (`approvals`, `rule-edit list`)
+/// stay non-interactive.
+fn require_interactive_terminal(
+    command: &str,
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+) -> anyhow::Result<()> {
+    if stdin_is_terminal && stdout_is_terminal {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to run '{command}' non-interactively: approval and rule changes \
+         must be typed by the user in an interactive terminal (stdin and stdout \
+         must both be TTYs). An AI client's shell is not an interactive terminal. \
+         Open PowerShell/a terminal yourself and run the command there."
+    )
+}
+
+/// Which CLI invocation mutates approval/rule state, if any. Used by
+/// main() to gate dispatch behind the interactive-terminal check.
+fn cli_mutation_command(args: &[String]) -> Option<&'static str> {
+    match args.first().map(|s| s.as_str()) {
+        Some("approve") => Some("approve"),
+        Some("rule-edit") => match args.get(1).map(|s| s.as_str()) {
+            Some("add" | "disable" | "enable") => Some("rule-edit"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Confirmation phrase for an approval: the last 6 characters of the
+/// approval id, retyped by the user after reading the summary. It is
+/// not a secret — its job is to prove a human at the terminal read
+/// which approval they are granting, on top of the TTY requirement.
+fn approval_confirmation_phrase(approval_id: &str) -> String {
+    let tail: String = approval_id
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    tail
+}
+
+struct ApprovalSummary {
+    approval_id: String,
+    action: String,
+    session_id: String,
+    request_hash: String,
+    detail: serde_json::Value,
+    expires_at: i64,
+}
+
+impl ApprovalSummary {
+    fn render(&self) -> String {
+        let paths = self.detail["paths"].to_string();
+        let deleted = self.detail["deleted_paths"].to_string();
+        let renamed = self.detail["renamed_paths"].to_string();
+        let base_sha = self.detail["base_sha"].as_str().unwrap_or("");
+        let reason_hash = sha256_hex(
+            self.detail["reason"].as_str().unwrap_or("").as_bytes(),
+        );
+        format!(
+            "승인 대상 요약 / approval summary\n\
+             - approval_id: {}\n\
+             - action: {}\n\
+             - session_id: {}\n\
+             - paths: {paths}\n\
+             - deleted_paths: {deleted}\n\
+             - renamed_paths: {renamed}\n\
+             - base_sha: {base_sha}\n\
+             - request_hash: {}…\n\
+             - reason_sha256: {}…\n\
+             - pending expires_at: {}",
+            self.approval_id,
+            self.action,
+            self.session_id,
+            &self.request_hash[..self.request_hash.len().min(12)],
+            &reason_hash[..12],
+            self.expires_at,
+        )
+    }
+}
+
+fn load_pending_approval(
+    db_path: &str,
+    approval_id: &str,
+    now: i64,
+) -> anyhow::Result<ApprovalSummary> {
+    let db = open_db(db_path)?;
+    let row: Option<(String, String, String, String, String, i64)> = db
         .query_row(
-            "SELECT status, action, detail_json, expires_at FROM approvals WHERE id = ?1",
+            "SELECT status, action, session_id, request_hash, detail_json, expires_at
+             FROM approvals WHERE id = ?1",
             params![approval_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .map(Some)
         .or_else(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             other => Err(other),
         })?;
-    let Some((status, action, detail_json, expires_at)) = row else {
+    let Some((status, action, session_id, request_hash, detail_json, expires_at)) = row
+    else {
         anyhow::bail!("unknown approval_id: {approval_id}");
     };
     if status != "pending" {
@@ -2616,25 +2729,67 @@ fn cli_approve(db_path: &str, approval_id: &str, now: i64) -> anyhow::Result<Str
     if now > expires_at {
         anyhow::bail!("approval {approval_id} has expired; ask the AI to request again");
     }
+    Ok(ApprovalSummary {
+        approval_id: approval_id.to_string(),
+        action,
+        session_id,
+        request_hash,
+        detail: serde_json::from_str(&detail_json).unwrap_or(serde_json::Value::Null),
+        expires_at,
+    })
+}
+
+/// Approve one pending approval after the user typed the confirmation
+/// phrase. main() reaches this only from an interactive terminal;
+/// tests call it directly with the phrase. A mismatched phrase is
+/// audit-logged and changes nothing.
+fn cli_approve_confirmed(
+    db_path: &str,
+    approval_id: &str,
+    now: i64,
+    typed_confirmation: &str,
+) -> anyhow::Result<String> {
+    let summary = load_pending_approval(db_path, approval_id, now)?;
+    let expected = approval_confirmation_phrase(approval_id);
+    let mut db = open_db(db_path)?;
+    if typed_confirmation.trim() != expected {
+        let _ = cli_audit(
+            &db,
+            "user_approve",
+            "REJECTED",
+            "confirmation phrase mismatch; not approved",
+            &serde_json::json!({"approval_id": approval_id, "action": summary.action}),
+        );
+        anyhow::bail!(
+            "confirmation phrase did not match; approval {approval_id} was NOT approved. \
+             Re-run in your terminal and type the last 6 characters of the approval_id."
+        );
+    }
+    // Re-check pending inside the transaction: the summary load and
+    // this update are separate connections, and another process must
+    // not be able to approve the same request twice.
     let tx = db.transaction()?;
-    tx.execute(
-        "UPDATE approvals SET status = 'approved', approved_at = ?1, expires_at = ?2 WHERE id = ?3",
+    let changed = tx.execute(
+        "UPDATE approvals SET status = 'approved', approved_at = ?1, expires_at = ?2
+         WHERE id = ?3 AND status = 'pending' AND expires_at >= ?1",
         params![now, now + APPROVED_TTL_SECONDS, approval_id],
     )?;
+    if changed == 0 {
+        anyhow::bail!("approval {approval_id} is no longer pending; not approved");
+    }
     cli_audit(
         &tx,
         "user_approve",
         "APPROVED",
         "",
-        &serde_json::json!({"approval_id": approval_id, "action": action,
-                             "detail": serde_json::from_str::<serde_json::Value>(&detail_json)
-                                 .unwrap_or(serde_json::Value::Null)}),
+        &serde_json::json!({"approval_id": approval_id, "action": summary.action,
+                             "detail": summary.detail}),
     )?;
     tx.commit()?;
     Ok(format!(
-        "approved {approval_id} ({action}); the AI may retry token_request with this \
-         approval_id within {} seconds. Detail: {detail_json}",
-        APPROVED_TTL_SECONDS
+        "approved {approval_id} ({}); the AI may retry token_request with this \
+         approval_id within {} seconds.",
+        summary.action, APPROVED_TTL_SECONDS
     ))
 }
 
@@ -2663,8 +2818,55 @@ fn cli_approvals(db_path: &str) -> anyhow::Result<String> {
     })
 }
 
-fn cli_rule_edit(db_path: &str, args: &[String], now: i64) -> anyhow::Result<String> {
+/// Confirmation phrase for a mutating rule-edit: retype what is being
+/// changed (`add` retypes the pattern, `disable`/`enable` retype
+/// "<op> <id>"). None for the read-only list.
+fn rule_edit_confirmation_phrase(args: &[String]) -> Option<String> {
+    match args.first().map(|s| s.as_str()) {
+        Some("add") => args.get(1).cloned(),
+        Some(op @ ("disable" | "enable")) => args.get(1).map(|id| format!("{op} {id}")),
+        _ => None,
+    }
+}
+
+fn rule_edit_summary(args: &[String]) -> String {
+    match args.first().map(|s| s.as_str()) {
+        Some("add") => format!(
+            "규칙 변경 요약 / rule change summary\n- op: add forbidden_term\n- pattern: {:?}",
+            args.get(1).map(|s| s.as_str()).unwrap_or("")
+        ),
+        Some(op @ ("disable" | "enable")) => format!(
+            "규칙 변경 요약 / rule change summary\n- op: {op}\n- rule_id: {}",
+            args.get(1).map(|s| s.as_str()).unwrap_or("")
+        ),
+        _ => "rule-edit list (read-only)".to_string(),
+    }
+}
+
+fn cli_rule_edit_confirmed(
+    db_path: &str,
+    args: &[String],
+    now: i64,
+    typed_confirmation: Option<&str>,
+) -> anyhow::Result<String> {
     let mut db = open_db(db_path)?;
+    // Mutating ops require the typed confirmation phrase; main()
+    // additionally requires an interactive terminal before dispatch.
+    if let Some(expected) = rule_edit_confirmation_phrase(args) {
+        if typed_confirmation.map(|t| t.trim()) != Some(expected.as_str()) {
+            let _ = cli_audit(
+                &db,
+                "rule_edit",
+                "REJECTED",
+                "confirmation phrase mismatch; rules unchanged",
+                &serde_json::json!({"args": args}),
+            );
+            anyhow::bail!(
+                "confirmation phrase did not match; rules were NOT changed. \
+                 Re-run in your terminal and type exactly: {expected}"
+            );
+        }
+    }
     match args.first().map(|s| s.as_str()) {
         Some("list") | None => {
             let mut stmt =
@@ -2736,26 +2938,66 @@ fn cli_rule_edit(db_path: &str, args: &[String], now: i64) -> anyhow::Result<Str
     }
 }
 
+/// Print the summary, then read one line of typed confirmation from
+/// the interactive terminal. Only called after the TTY check passes.
+fn prompt_typed_confirmation(summary: &str, instruction: &str) -> anyhow::Result<String> {
+    use std::io::Write;
+    println!("{summary}");
+    print!("{instruction} ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+
 const CLI_USAGE: &str = "usage:
   ai-gateway [--db <path>]                 run the stdio MCP server
   ai-gateway approve <approval_id> [--db <path>]
   ai-gateway approvals [--db <path>]       list pending/approved approvals
   ai-gateway rule-edit list|add <pattern>|disable <id>|enable <id> [--db <path>]
 The database path defaults to $AI_GATEWAY_DB or ./ai-gateway.db.
-approve and rule-edit are user-only: they are not MCP tools.
+approve and mutating rule-edit are user-only: they are not MCP tools,
+run only in an interactive terminal (stdin/stdout TTYs), and require
+typing a confirmation phrase shown in the summary. Non-interactive
+execution (AI client shell, pipe, script) is refused; there is no
+flag or environment variable that bypasses this.
 GitHub write proxying reads its credential only from the
 AI_GATEWAY_GITHUB_TOKEN environment variable of this process
 (AI_GATEWAY_GITHUB_API_BASE overrides the API base URL).";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    use std::io::IsTerminal;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Approval and rule changes are user-only: refuse non-interactive
+    // execution (an AI client's shell, a pipe, a script) before doing
+    // anything else. No flag or env var bypasses this.
+    if let Some(command) = cli_mutation_command(&args) {
+        require_interactive_terminal(
+            command,
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        )?;
+    }
     match args.first().map(|s| s.as_str()) {
         Some("approve") => {
             let id = args
                 .get(1)
                 .ok_or_else(|| anyhow::anyhow!("usage: ai-gateway approve <approval_id>"))?;
-            println!("{}", cli_approve(&cli_db_path(&args), id, now_unix())?);
+            let db_path = cli_db_path(&args);
+            let summary = load_pending_approval(&db_path, id, now_unix())?;
+            let typed = prompt_typed_confirmation(
+                &summary.render(),
+                &format!(
+                    "승인하려면 위 approval_id의 끝 6자를 직접 입력하세요 / \
+                     type the last 6 characters of the approval_id above to approve:"
+                ),
+            )?;
+            println!(
+                "{}",
+                cli_approve_confirmed(&db_path, id, now_unix(), &typed)?
+            );
             return Ok(());
         }
         Some("approvals") => {
@@ -2763,9 +3005,37 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("rule-edit") => {
+            let db_path = cli_db_path(&args);
+            let sub = &args[1..];
+            // Strip a trailing --db <path> pair before interpreting
+            // the subcommand arguments.
+            let mut sub_args: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < sub.len() {
+                if sub[i] == "--db" {
+                    i += 2;
+                    continue;
+                }
+                sub_args.push(sub[i].clone());
+                i += 1;
+            }
+            let typed = match rule_edit_confirmation_phrase(&sub_args) {
+                Some(phrase) => Some(prompt_typed_confirmation(
+                    &rule_edit_summary(&sub_args),
+                    &format!(
+                        "적용하려면 다음을 직접 입력하세요 / type exactly to apply: {phrase}\n>"
+                    ),
+                )?),
+                None => None,
+            };
             println!(
                 "{}",
-                cli_rule_edit(&cli_db_path(&args), &args[1..], now_unix())?
+                cli_rule_edit_confirmed(
+                    &db_path,
+                    &sub_args,
+                    now_unix(),
+                    typed.as_deref()
+                )?
             );
             return Ok(());
         }
@@ -3119,7 +3389,8 @@ mod tests {
         };
         assert_eq!(retry(&g)["code"], "approval_invalid");
         // User-only CLI approves (separate connection, same DB file).
-        let msg = cli_approve(&db, &approval_id, NOW).unwrap();
+        let phrase = approval_confirmation_phrase(&approval_id);
+        let msg = cli_approve_confirmed(&db, &approval_id, NOW, &phrase).unwrap();
         assert!(msg.contains("approved"), "{msg}");
         let v = retry(&g);
         assert_eq!(v["verdict"], "ISSUED", "{v}");
@@ -3203,19 +3474,19 @@ mod tests {
         let tools = g.status()["tools"].to_string();
         assert!(!tools.contains("approve") && !tools.contains("rule"), "{tools}");
         // User adds a term via CLI; the running gateway picks it up.
-        cli_rule_edit(&db, &["add".into(), "구명칭X".into()], NOW).unwrap();
+        cli_rule_edit_confirmed(&db, &["add".into(), "구명칭X".into()], NOW, Some("구명칭X")).unwrap();
         let mut p = commit_params(&id);
         p.commit_message = Some("fix: 구명칭X 정리".into());
         assert_eq!(g.request_token(p, NOW)["code"], "forbidden_term");
         // User disables it via CLI; the same commit now passes.
-        let list = cli_rule_edit(&db, &["list".into()], NOW).unwrap();
+        let list = cli_rule_edit_confirmed(&db, &["list".into()], NOW, None).unwrap();
         let rule_id = list
             .lines()
             .find(|l| l.contains("구명칭X"))
             .and_then(|l| l.split_whitespace().next())
             .unwrap()
             .to_string();
-        cli_rule_edit(&db, &["disable".into(), rule_id], NOW).unwrap();
+        cli_rule_edit_confirmed(&db, &["disable".into(), rule_id.clone()], NOW, Some(&format!("disable {rule_id}"))).unwrap();
         let mut p = commit_params(&id);
         p.commit_message = Some("fix: 구명칭X 정리".into());
         assert_eq!(g.request_token(p, NOW)["verdict"], "ISSUED");
@@ -3573,7 +3844,7 @@ mod tests {
         let v = request(&g, &id, "issue_close", vec!["src"]);
         assert_eq!(v["code"], "approval_required", "{v}");
         let approval_id = v["approval_id"].as_str().unwrap().to_string();
-        cli_approve(&db, &approval_id, NOW).unwrap();
+        cli_approve_confirmed(&db, &approval_id, NOW, &approval_confirmation_phrase(&approval_id)).unwrap();
         let issued = g.request_token(
             TokenRequestParams {
                 session_id: id.clone(),
@@ -3837,4 +4108,140 @@ mod tests {
         assert_eq!(evidence_rows, 1);
     }
 
+    #[test]
+    fn mutating_cli_requires_interactive_terminal() {
+        // 2026-12-17 실측: 승인 명령을 Codex 입력칸에 붙여넣자 AI 셸이
+        // approve를 대신 실행했다. 비대화형 실행은 전부 거부한다.
+        for (stdin_tty, stdout_tty) in [(false, false), (true, false), (false, true)] {
+            let err = require_interactive_terminal("approve", stdin_tty, stdout_tty)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("interactive terminal"), "{err}");
+            assert!(err.contains("NOT") || err.contains("refusing"), "{err}");
+        }
+        assert!(require_interactive_terminal("approve", true, true).is_ok());
+        // Dispatch classification: mutations gated, read-only not.
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(cli_mutation_command(&v(&["approve", "apr-x"])), Some("approve"));
+        assert_eq!(cli_mutation_command(&v(&["rule-edit", "add", "x"])), Some("rule-edit"));
+        assert_eq!(cli_mutation_command(&v(&["rule-edit", "disable", "3"])), Some("rule-edit"));
+        assert_eq!(cli_mutation_command(&v(&["rule-edit", "list"])), None);
+        assert_eq!(cli_mutation_command(&v(&["approvals"])), None);
+        assert_eq!(cli_mutation_command(&v(&[])), None);
+    }
+
+    #[test]
+    fn noninteractive_binary_refuses_approve_and_rule_edit() {
+        // 실제 바이너리를 파이프로 실행(AI 셸 방식)하면 거부되고
+        // 상태가 바뀌지 않아야 한다.
+        let db = temp_db();
+        let g = Gateway::open(&db).unwrap();
+        let id = confirmed(&g);
+        let v = g.request_token(
+            TokenRequestParams {
+                paths: vec!["src/old_engine.rs".into()],
+                deleted_paths: vec!["src/old_engine.rs".into()],
+                ..commit_params(&id)
+            },
+            NOW,
+        );
+        let approval_id = v["approval_id"].as_str().unwrap().to_string();
+        drop(g);
+        // Unit tests live in the bin target, so CARGO_BIN_EXE_* is not
+        // set; locate the built gateway binary near the test binary
+        // or under the manifest target dir.
+        let exe = std::env::current_exe().unwrap();
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bin = [
+            exe.parent().map(|d| d.join("ai-gateway")),
+            exe.parent()
+                .and_then(|d| d.parent())
+                .map(|d| d.join("ai-gateway")),
+            Some(manifest.join("target/debug/ai-gateway")),
+            Some(manifest.join("target/release/ai-gateway")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|c| c.exists())
+        .expect("gateway binary not found; run cargo build first");
+        for args in [
+            vec!["approve".to_string(), approval_id.clone(), "--db".into(), db.clone()],
+            vec![
+                "rule-edit".into(),
+                "add".into(),
+                "우회시도".into(),
+                "--db".into(),
+                db.clone(),
+            ],
+        ] {
+            let out = std::process::Command::new(&bin)
+                .args(&args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{args:?} must refuse non-interactively");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(text.contains("interactive terminal"), "{text}");
+        }
+        // Nothing changed: approval still pending, rule not added.
+        let list = cli_approvals(&db).unwrap();
+        assert!(list.contains(&approval_id) && list.contains("pending"), "{list}");
+        let rules = cli_rule_edit_confirmed(&db, &["list".into()], NOW, None).unwrap();
+        assert!(!rules.contains("우회시도"), "{rules}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn confirmation_mismatch_does_not_approve_or_change_rules() {
+        let db = temp_db();
+        let g = Gateway::open(&db).unwrap();
+        let id = confirmed(&g);
+        let v = g.request_token(
+            TokenRequestParams {
+                paths: vec!["src/old_engine.rs".into()],
+                deleted_paths: vec!["src/old_engine.rs".into()],
+                ..commit_params(&id)
+            },
+            NOW,
+        );
+        let approval_id = v["approval_id"].as_str().unwrap().to_string();
+        // Summary renders the non-sensitive facts the user confirms.
+        let summary = load_pending_approval(&db, &approval_id, NOW).unwrap();
+        let rendered = summary.render();
+        assert!(rendered.contains(&approval_id), "{rendered}");
+        assert!(rendered.contains("src/old_engine.rs"), "{rendered}");
+        // Wrong phrase: refused, still pending, rejection audited.
+        let err = cli_approve_confirmed(&db, &approval_id, NOW, "wrong!").unwrap_err();
+        assert!(err.to_string().contains("NOT approved"), "{err}");
+        assert_eq!(audit_count(&g, "user_approve", "REJECTED"), 1);
+        assert_eq!(audit_count(&g, "user_approve", "APPROVED"), 0);
+        // Correct phrase (approval_id tail) approves.
+        let phrase = approval_confirmation_phrase(&approval_id);
+        assert_eq!(phrase.len(), 6);
+        let msg = cli_approve_confirmed(&db, &approval_id, NOW, &phrase).unwrap();
+        assert!(msg.contains("approved"), "{msg}");
+        assert_eq!(audit_count(&g, "user_approve", "APPROVED"), 1);
+        // Rule-edit: wrong phrase leaves rules unchanged.
+        let err = cli_rule_edit_confirmed(
+            &db,
+            &["add".into(), "새금지".into()],
+            NOW,
+            Some("다른문구"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("NOT changed"), "{err}");
+        let rules = cli_rule_edit_confirmed(&db, &["list".into()], NOW, None).unwrap();
+        assert!(!rules.contains("새금지"), "{rules}");
+        cli_rule_edit_confirmed(&db, &["add".into(), "새금지".into()], NOW, Some("새금지"))
+            .unwrap();
+        let rules = cli_rule_edit_confirmed(&db, &["list".into()], NOW, None).unwrap();
+        assert!(rules.contains("새금지"), "{rules}");
+        let _ = std::fs::remove_file(&db);
+    }
 }

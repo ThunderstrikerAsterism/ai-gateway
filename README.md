@@ -1,4 +1,4 @@
-# ai-gateway (M3, 0.3.1)
+# ai-gateway (M3, 0.3.2)
 
 AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9절
 (`ai-orchestration-design.md`, 저장소 밖 로컬 목표 폴더에 있음).
@@ -62,16 +62,30 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
 해시에 묶이고, 1회용이며, 승인 후 600초 안에 써야 한다. 승인 기록은 감사 로그에 남는다.
 
 ```
-ai-gateway approvals                 # 대기/승인된 요청 목록
-ai-gateway approve <approval_id>     # 승인
-ai-gateway rule-edit list            # 금지 용어 규칙 목록
-ai-gateway rule-edit add <pattern>   # 금지 용어 추가
-ai-gateway rule-edit disable <id>    # 규칙 비활성화
-ai-gateway rule-edit enable <id>     # 규칙 활성화
+ai-gateway approvals                 # 대기/승인된 요청 목록 (읽기 전용)
+ai-gateway approve <approval_id>     # 승인 (대화형 터미널 + 확인 문구 입력)
+ai-gateway rule-edit list            # 금지 용어 규칙 목록 (읽기 전용)
+ai-gateway rule-edit add <pattern>   # 금지 용어 추가 (대화형 + 확인 문구)
+ai-gateway rule-edit disable <id>    # 규칙 비활성화 (대화형 + 확인 문구)
+ai-gateway rule-edit enable <id>     # 규칙 활성화 (대화형 + 확인 문구)
 ```
 
 DB 경로는 `--db <path>` 또는 환경변수 `AI_GATEWAY_DB`, 기본값은 작업 디렉터리의
 `ai-gateway.db`. 서버가 떠 있는 동안에도 CLI를 쓸 수 있다(WAL).
+
+승인·규칙 변경은 **대화형 터미널 전용**이다(0.3.2부터). 2026-12-17
+실측에서 승인 명령을 AI 클라이언트 입력칸에 붙여넣자 AI 셸이
+`approve`를 대신 실행해 승인되는 우회가 확인됐다. 그래서 stdin과
+stdout이 모두 TTY가 아니면 거부하고, 대화형이어도 승인 대상 요약을
+보여준 뒤 사용자가 approval_id 끝 6자(규칙 변경은 변경 대상)를 직접
+타이핑해야 적용된다. 잘못 입력하면 승인되지 않고 거부 기록이 감사
+로그에 남는다. 우회 플래그나 환경변수는 없다.
+
+한계: 이 장치는 AI 셸의 비대화형 실행을 막는 층이다. AI가 사용자와
+같은 계정·같은 대화형 터미널을 완전히 장악하면(가짜 TTY 포함) 막을
+수 없다. DB를 AI 작업공간 밖에 두고 AI 샌드박스 계정이 닿지 못하게
+폴더 ACL을 거는 운영을 권장한다. DB를 직접 쓸 수 있는 프로세스는
+승인 상태를 위조할 수 있으므로, DB 쓰기 권한이 곧 승인 권한이다.
 
 ## M1에서 이어지는 규칙
 
@@ -90,22 +104,23 @@ DB 경로는 `--db <path>` 또는 환경변수 `AI_GATEWAY_DB`, 기본값은 작
   승인 소진과 토큰 소진은 조건부 UPDATE 트랜잭션이라, 같은 DB를 보는
   게이트 프로세스가 여럿이어도 토큰 1회 사용이 깨지지 않는다
 
-검증: `cargo build` 경고 0, `cargo test` 30개 통과(M1/M2/M3 케이스 +
+검증: `cargo build` 경고 0, `cargo test` 33개 통과(M1/M2/M3 케이스 +
 재시작 후 세션·토큰 유지, 만료 거부, 동시 프로세스 토큰 1회 사용,
-구 스키마 DB 마이그레이션, 빈 GitHub 토큰=없음 취급). stdio 스모크에서
-프로세스를 3번 새로 띄워 선언 → (재시작) 확인·발급 → (재시작) 상태 조회·
-금지 용어 거부·소진·재사용 거부가 이어지는 것을 확인했고, 토큰 원문이
-DB에 없음을 확인했다.
-실클라이언트: 2026-12-17 Codex 0.172.0 실측(기준 `5ad3783`)에서 연결
-9도구·상태 조회·선언은 PASS였으나, 턴마다 프로세스가 새로 떠서 메모리
-세션이 사라지는 FAIL을 확인했고 0.3.1에서 영속화로 고쳤다. 수정 후
-재검증과 실제 별무리 작업 1건의 게이트 경유는 아직 미검증
-(NOT_VERIFIED)이다. 기록은 docs/client-verification.md 7절 참고. 실제 대행은 아래 자격증명 설정 후에만 가능하다.
-실클라이언트 연결 검증 절차와 체크리스트, 설정 예시는
-[docs/client-verification.md](docs/client-verification.md)에 있다
-(예시: [examples/muse-settings.example.json](examples/muse-settings.example.json),
-[examples/claude-code-add.txt](examples/claude-code-add.txt)).
-사용자 PC에서 체크리스트를 실행하고 결과 표를 채워야 검증된 것으로 친다.
+구 스키마 DB 마이그레이션, 빈 GitHub 토큰=없음 취급, 비대화형
+approve/rule-edit 거부, 확인 문구 불일치 시 미승인). stdio 스모크에서
+선언→확인→발급→금지 용어 거부→삭제 승인 요구가 이어지고, 비대화형
+approve가 거부되며 승인 대기가 유지되는 것을 확인했다. PTY 스모크에서
+대화형 승인 요약 표시, 잘못된 확인 문구 거부, 올바른 문구 승인도
+확인했다.
+실클라이언트: 2026-12-17 Codex 0.172.0 재검증(기준 `83ac982`, 0.3.1)에서
+연결 9도구, 선언(sess-2), 다음 턴 확인 CONFIRMED·정상 발급 ISSUED,
+금지 용어 거부, 삭제 승인 전 거부→승인 후 발급까지 PASS였고 턴 간
+세션 유지가 확인됐다. 같은 실측에서 승인 CLI 우회(AI 셸 대신 실행)가
+발견돼 0.3.2에서 대화형 전용+확인 문구로 막았다. 그 수정의
+실클라이언트 재검증, Muse Code/Claude Code 연결, 실제 별무리 작업
+1건의 게이트 경유는 아직 미검증(NOT_VERIFIED)이다. 기록은
+docs/client-verification.md 7절 참고. 실제 대행은 아래 자격증명 설정
+후에만 가능하다.
 
 ## GitHub 자격증명 (M3, 사용자 설정)
 
@@ -157,5 +172,6 @@ stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. 
   (사용자 PC에 토큰 설정 후)
 - 2주 실사용 측정: 거부 횟수·사유 분포, 우회 시도, 불편 지점 보고
 - 정책 전제 대조의 실제 저장소 스캔 연동, 지침 조각 해시 묶기
-- 실클라이언트 연결 재검증 (0.3.1 영속화 수정 후, Codex부터)
+- 0.3.2 승인 채널 수정 실클라이언트 재검증 (비대화형 거부 + 대화형
+  승인 확인), Muse Code/Claude Code 연결 검증
   (절차·실측 기록은 docs/client-verification.md)
