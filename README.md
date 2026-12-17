@@ -1,4 +1,4 @@
-# ai-gateway (M3, 0.4.0)
+# ai-gateway (M3, 0.5.0)
 
 AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9절
 (`ai-orchestration-design.md`, 저장소 밖 로컬 목표 폴더에 있음).
@@ -18,6 +18,12 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
   발급. action: `file_write` / `commit` / `issue_comment` / `issue_close` /
   `policy_change`. commit 요청은 아래 사전 검사 5종을 거친다
 - `token_consume(session_id, token, action, paths, base_sha)` — 쓰기 시점 검증 후 소진
+- `check_entrypoint_audit(session_id?, owner?, repo?, branch?)` — 검사 파일
+  도달 가능성 감사(0.5.0). 게이트가 저장소 트리와 진입점 파일(워크플로,
+  package.json, Makefile/justfile/Taskfile, CI 설정, 진입점이 참조하는
+  스크립트)을 GitHub에서 직접 조회해, 어디서도 실행되지 않는 검사 파일
+  (고아 검사) 후보를 보고한다. 대상 우선순위는 CI 조회와 같다(세션 선언
+  > 인자 > `AI_GATEWAY_CI_REPO`)
 - `github_commit(session_id, token, owner, repo, branch, message, files, deleted_paths, base_sha, idempotency_key?)`
   — commit 토큰 소진 + 실행 페이로드에 대한 강한 사전 검사 재실행 + 원격 브랜치
   HEAD가 base_sha와 같은지 확인한 뒤에야 GitHub Git Data API로
@@ -73,6 +79,38 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
 강한 검사(1·3·4·5)는 승인 게이트보다 먼저 실행된다. 사용자 승인이 금지 용어나
 증거 승계를 덮어주지는 않는다.
 
+## 고아 검사 진입점 감사 (0.5.0, 감사 보고서 제안 2순위)
+
+검사 파일이 저장소에 있어도 CI·스크립트 진입점에서 실행되지 않으면
+고아 상태로 방치된다(별무리 ledger 테스트 2개 사례). 게이트가 직접
+판정한다. 호출자가 준 파일 목록은 신뢰하지 않는다.
+
+- 검사 파일 판정: `tests/`·`test/`·`__tests__/`·`spec/` 아래 코드 파일,
+  `*.test.*`·`*.spec.*`·`*_test.*`·`test_*` 등 이름 패턴. 픽스처·헬퍼·
+  데이터 파일(conftest, fixtures/, 스냅샷 등)은 제외한다
+- 도달 판정: 진입점 본문에 경로/파일명이 직접 참조되거나, 진입점의
+  glob 패턴(`tests/*.test.mjs` 등)에 맞거나, 실행되는 테스트 러너가
+  자동 발견하는 경우(cargo test의 crate `tests/*.rs`, go test의
+  `*_test.go`, 파일 인자 없는 pytest/node --test/vitest/jest의 기본
+  발견 범위, Maven/Gradle의 `src/test`, dotnet test). 특정 파일을
+  명시한 러너 명령(`node --test tests/ui.test.mjs`)은 그 파일만
+  도달한 것으로 본다. 이 구분이 없으면 별무리 ledger 테스트를 놓친다
+- 디렉터리가 통째로 인자로 넘어가는 경우(`node scripts/run.mjs tests/`)는
+  동적 실행 가능성을 배제할 수 없어 고아가 아닌 `possibly_reached`로
+  따로 보고한다. 진입점 파일을 읽지 못한 경우 그 목록을 보고하고,
+  그 상태의 고아 후보는 commit 토큰을 막지 않는다(오탐 방지)
+- 주기 감사: commit 토큰 요청 시 대상 저장소의 캐시된 감사 결과가
+  7일보다 오래됐으면 게이트가 자동으로 다시 감사한다. 고아 후보가
+  있으면 `orphan_check_ack`에 고아 경로를 명시한 인지 문구가 있어야
+  발급되고(`orphan_checks_unacknowledged`), 인지는 같은 고아 집합에
+  대해 기억되어 매 커밋마다 다시 요구하지 않는다. 고아 집합이
+  바뀌면 다시 묻는다
+- 조회 실패 정책은 CI 상태 검사와 달리 warn-only다. 고아 검사는
+  위생 신호이지 안전 경계가 아니므로, 감사를 못 돌리면 토큰은
+  발급하되 경고를 응답(`warnings`)에 담고 감사 로그에 남긴다
+- `check_entrypoint_audit` 도구로 언제든 수동 감사를 돌릴 수 있고,
+  결과는 DB(`entrypoint_audits`)와 감사 로그에 남는다
+
 ## 사용자 승인 채널 (로컬 CLI)
 
 승인 필요 행동(`issue_close`, `policy_change`, 삭제·이동 포함)은 거부되면서
@@ -123,15 +161,18 @@ stdout이 모두 TTY가 아니면 거부하고, 대화형이어도 승인 대상
   승인 소진과 토큰 소진은 조건부 UPDATE 트랜잭션이라, 같은 DB를 보는
   게이트 프로세스가 여럿이어도 토큰 1회 사용이 깨지지 않는다
 
-검증: `cargo build` 경고 0, `cargo test` 39개 통과(M1/M2/M3 케이스 +
+검증: `cargo build` 경고 0, `cargo test` 44개 통과(M1/M2/M3 케이스 +
 재시작 후 세션·토큰 유지, 만료 거부, 동시 프로세스 토큰 1회 사용,
 구 스키마 DB 마이그레이션, 빈 GitHub 토큰=없음 취급, 비대화형
 approve/rule-edit 거부, 확인 문구 불일치 시 미승인, 0.4.0 CI 자동 조회:
 연속 실패 감지 거부·단계명/워크플로명 인지 후 발급, 호출자가 0으로
 숨겨도 감지, 조회가 초록이면 호출자 신고보다 우선, 조회 실패·대상
 없음 시 `ci_status_unavailable` fail-closed, 세션 대상이 토큰 요청
-대상을 이김). 목 GitHub 서버 기반이다. 실클라이언트에서 0.4.0 CI
-조회가 동작하는지는 아직 NOT_VERIFIED다.
+대상을 이김, 0.5.0 고아 검사 감사: 참조된 검사 옆 고아 검출, glob·
+러너 자동 발견 도달, 디렉터리 인자 possibly_reached, 고아 인지
+게이트와 인지 기억, 조회 실패 시 warn-only 발급, 세션 대상 우선).
+목 GitHub 서버 기반이다. 실클라이언트에서 0.4.0 CI 조회와 0.5.0
+고아 검사 감사가 동작하는지는 아직 NOT_VERIFIED다.
 실클라이언트: 2026-12-17 Codex 0.172.0 재검증(기준 `83ac982`, 0.3.1)에서
 연결 9도구, 선언(sess-2), 다음 턴 확인 CONFIRMED·정상 발급 ISSUED,
 금지 용어 거부, 삭제 승인 전 거부→승인 후 발급까지 PASS였고 턴 간
@@ -197,6 +238,8 @@ stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. 
   github_owner/github_repo 선언 또는 AI_GATEWAY_CI_REPO 설정 후
   연속 실패 저장소에서 거부·인지 후 발급 확인), Muse Code/Claude
   Code 연결 검증 (절차·실측 기록은 docs/client-verification.md)
-- 감사 보고서 제안 2순위부터: 검사 실행 진입점 주기 감사, 정책 전제
-  실제 저장소 스캔, 증거 원본 위치 등록 강제, 커밋 마커-변경 종류
-  일치 검사
+- 감사 보고서 제안 3순위부터: 정책 전제 실제 저장소 스캔, 증거 원본
+  위치 등록 강제, 커밋 마커-변경 종류 일치 검사
+- 0.5.0 고아 검사 감사 실클라이언트 재검증 (도구 10개 확인,
+  check_entrypoint_audit 실행, 고아 있는 저장소에서 commit 토큰
+  거부·인지 후 발급 확인)

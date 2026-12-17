@@ -305,6 +305,11 @@ struct TokenRequestParams {
     ci_repo: Option<String>,
     #[serde(default)]
     ci_branch: Option<String>,
+    /// Explicit acknowledgement of orphan check files found by the
+    /// entrypoint audit; must name an orphan path and state it is
+    /// recognized. Remembered for the same orphan set.
+    #[serde(default)]
+    orphan_check_ack: Option<String>,
     /// Approval id previously returned with an approval_required refusal
     /// and approved by the user via the local CLI.
     #[serde(default)]
@@ -420,6 +425,24 @@ struct SessionCloseParams {
     /// SHA the evidence belongs to; must equal the session base_sha.
     #[serde(default)]
     evidence_sha: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+struct CheckEntrypointAuditParams {
+    /// Session whose declared repository is audited. When the session
+    /// declared github_owner/github_repo, that target wins and cannot
+    /// be swapped by the fields below.
+    #[serde(default)]
+    session_id: Option<String>,
+    /// Repository owner, used only when the session declared none.
+    #[serde(default)]
+    owner: Option<String>,
+    /// Repository name, used only when the session declared none.
+    #[serde(default)]
+    repo: Option<String>,
+    /// Branch to audit (default: main).
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 fn now_unix() -> i64 {
@@ -720,6 +743,249 @@ impl Inner {
         }
     }
 
+    /// Persist an entrypoint audit result and its audit-log row.
+    /// A refresh keeps the previous acknowledgement only when the
+    /// orphan set is unchanged.
+    fn store_entrypoint_audit(
+        &self,
+        now: i64,
+        session_id: Option<&str>,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        audit: &EntrypointAudit,
+    ) -> Result<(), String> {
+        let orphan_paths = audit.orphan_paths();
+        let hash = orphan_set_hash(&orphan_paths);
+        let previous_ack: Option<(Option<String>, Option<i64>)> = self
+            .db
+            .query_row(
+                "SELECT acked_orphan_hash, acked_at FROM entrypoint_audits
+                 WHERE owner = ?1 AND repo = ?2 AND branch = ?3
+                 ORDER BY checked_at DESC, id DESC LIMIT 1",
+                params![owner, repo, branch],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other.to_string()),
+            })?;
+        let (acked_hash, acked_at) = match previous_ack {
+            Some((Some(h), at)) if h == hash => (Some(h), at),
+            _ => (None, None),
+        };
+        self.tx_begin()?;
+        let stored = (|| -> Result<(), String> {
+            self.db
+                .execute(
+                    "INSERT INTO entrypoint_audits
+                        (owner, repo, branch, tree_sha, checked_at, orphan_paths,
+                         result_json, acked_orphan_hash, acked_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        owner,
+                        repo,
+                        branch,
+                        audit.tree_sha,
+                        now,
+                        serde_json::json!(orphan_paths).to_string(),
+                        audit.to_json(owner, repo, branch, now).to_string(),
+                        acked_hash,
+                        acked_at
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            self.audit(
+                now,
+                session_id,
+                "check_entrypoint_audit",
+                None,
+                "AUDITED",
+                "",
+                None,
+                &serde_json::json!({
+                    "target": format!("{owner}/{repo}@{branch}"),
+                    "tree_sha": audit.tree_sha,
+                    "tree_truncated": audit.truncated,
+                    "check_files": audit.check_files.len(),
+                    "entrypoints_checked": audit.entrypoints,
+                    "entrypoint_fetch_failures": audit.entrypoint_fetch_failures,
+                    "orphan_candidates": orphan_paths,
+                    "possibly_reached": audit.possibly_reached.iter()
+                        .map(|o| o.path.clone()).collect::<Vec<_>>(),
+                }),
+            )
+        })();
+        match stored.and_then(|()| self.tx_commit()) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.tx_rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// Latest cached audit for a target:
+    /// (row id, checked_at, orphan paths, acked orphan hash,
+    ///  entrypoint fetch failure count)
+    fn latest_entrypoint_audit(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<(i64, i64, Vec<String>, Option<String>, usize)>, String> {
+        let row: Option<(i64, i64, String, Option<String>, String)> = self
+            .db
+            .query_row(
+                "SELECT id, checked_at, orphan_paths, acked_orphan_hash, result_json
+                 FROM entrypoint_audits
+                 WHERE owner = ?1 AND repo = ?2 AND branch = ?3
+                 ORDER BY checked_at DESC, id DESC LIMIT 1",
+                params![owner, repo, branch],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other.to_string()),
+            })?;
+        Ok(row.map(|(id, checked_at, orphans_raw, acked_hash, result_raw)| {
+            let orphans: Vec<String> =
+                serde_json::from_str(&orphans_raw).unwrap_or_default();
+            let failures = serde_json::from_str::<serde_json::Value>(&result_raw)
+                .ok()
+                .and_then(|v| {
+                    v["entrypoint_fetch_failures"]
+                        .as_array()
+                        .map(|a| a.len())
+                })
+                .unwrap_or(0);
+            (id, checked_at, orphans, acked_hash, failures)
+        }))
+    }
+
+    /// Commit-token gate for orphan checks. Returns:
+    /// - Ok(None): no orphans, or this orphan set was acknowledged
+    /// - Ok(Some(warning)): audit unavailable/incomplete; token may
+    ///   still issue (warn-only, see module comment)
+    /// - Err((orphans, entrypoints)): acknowledgement required
+    /// Err(String) via the outer Result is an audit-log failure and
+    /// the caller refuses fail-closed like every other verdict.
+    fn entrypoint_gate(
+        &self,
+        now: i64,
+        session_id: &str,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        ack: &str,
+    ) -> Result<Result<Option<String>, (Vec<String>, Vec<String>)>, String> {
+        let latest = self.latest_entrypoint_audit(owner, repo, branch)?;
+        let fresh = latest
+            .as_ref()
+            .map(|(_, checked_at, _, _, _)| {
+                now - checked_at < ENTRYPOINT_AUDIT_FRESH_SECONDS
+            })
+            .unwrap_or(false);
+        let (orphans, acked_hash, entrypoints) = if fresh {
+            let (_, _, orphans, acked_hash, failures) = latest.unwrap();
+            if failures > 0 && !orphans.is_empty() {
+                return Ok(Ok(Some(format!(
+                    "entrypoint audit for {owner}/{repo}@{branch} had {failures} \
+                     unreadable entrypoint file(s); orphan candidates are unverified \
+                     and were not gated"
+                ))));
+            }
+            (orphans, acked_hash, Vec::new())
+        } else {
+            match fetch_entrypoint_audit(&self.github, owner, repo, branch) {
+                Err(e) => {
+                    self.audit(
+                        now,
+                        Some(session_id),
+                        "check_entrypoint_audit",
+                        None,
+                        "UNAVAILABLE",
+                        &e,
+                        None,
+                        &serde_json::json!({
+                            "target": format!("{owner}/{repo}@{branch}"),
+                            "lookup_error": e,
+                        }),
+                    )?;
+                    return Ok(Ok(Some(format!(
+                        "entrypoint audit for {owner}/{repo}@{branch} could not run \
+                         ({e}); orphan checks were not gated this time"
+                    ))));
+                }
+                Ok(audit) => {
+                    let entrypoints = audit.entrypoints.clone();
+                    let failures = audit.entrypoint_fetch_failures.len();
+                    let orphans = audit.orphan_paths();
+                    self.store_entrypoint_audit(
+                        now,
+                        Some(session_id),
+                        owner,
+                        repo,
+                        branch,
+                        &audit,
+                    )?;
+                    if failures > 0 && !orphans.is_empty() {
+                        return Ok(Ok(Some(format!(
+                            "entrypoint audit for {owner}/{repo}@{branch} had {failures} \
+                             unreadable entrypoint file(s); orphan candidates are \
+                             unverified and were not gated"
+                        ))));
+                    }
+                    let acked_hash = self
+                        .latest_entrypoint_audit(owner, repo, branch)?
+                        .and_then(|(_, _, _, h, _)| h);
+                    (orphans, acked_hash, entrypoints)
+                }
+            }
+        };
+        if orphans.is_empty() {
+            return Ok(Ok(None));
+        }
+        let hash = orphan_set_hash(&orphans);
+        if acked_hash.as_deref() == Some(hash.as_str()) {
+            return Ok(Ok(None));
+        }
+        let ack_lower = ack.to_lowercase();
+        let names_orphan = orphans.iter().any(|path| {
+            let basename = path.rsplit('/').next().unwrap_or(path);
+            ack_lower.contains(&path.to_lowercase())
+                || ack_lower.contains(&basename.to_lowercase())
+        });
+        if names_orphan && ack_recognizes(ack) {
+            self.db
+                .execute(
+                    "UPDATE entrypoint_audits SET acked_orphan_hash = ?1, acked_at = ?2
+                     WHERE id = (SELECT id FROM entrypoint_audits
+                                 WHERE owner = ?3 AND repo = ?4 AND branch = ?5
+                                 ORDER BY checked_at DESC, id DESC LIMIT 1)",
+                    params![hash, now, owner, repo, branch],
+                )
+                .map_err(|e| e.to_string())?;
+            self.audit(
+                now,
+                Some(session_id),
+                "check_entrypoint_audit",
+                None,
+                "ACKNOWLEDGED",
+                "",
+                None,
+                &serde_json::json!({
+                    "target": format!("{owner}/{repo}@{branch}"),
+                    "orphan_candidates": orphans,
+                }),
+            )?;
+            return Ok(Ok(None));
+        }
+        Ok(Err((orphans, entrypoints)))
+    }
+
     fn reject_token_request(
         &self,
         now: i64,
@@ -832,6 +1098,11 @@ fn open_db(db_path: &str) -> anyhow::Result<Connection> {
          CREATE TABLE IF NOT EXISTS evidence (
             id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, sha TEXT,
             kind TEXT, ref TEXT, created_at INTEGER);
+         CREATE TABLE IF NOT EXISTS entrypoint_audits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT, repo TEXT,
+            branch TEXT, tree_sha TEXT, checked_at INTEGER,
+            orphan_paths TEXT, result_json TEXT,
+            acked_orphan_hash TEXT, acked_at INTEGER);
          CREATE TABLE IF NOT EXISTS github_executions (
             idempotency_key TEXT PRIMARY KEY, session_id TEXT, action TEXT,
             payload_hash TEXT, status TEXT, result_json TEXT,
@@ -863,6 +1134,8 @@ fn open_db(db_path: &str) -> anyhow::Result<Connection> {
             name TEXT PRIMARY KEY, value INTEGER NOT NULL);
          CREATE UNIQUE INDEX IF NOT EXISTS idx_tokens_token_hash ON tokens(token_hash);
          CREATE INDEX IF NOT EXISTS idx_tokens_session ON tokens(session_id);
+         CREATE INDEX IF NOT EXISTS idx_entrypoint_audits_target
+            ON entrypoint_audits(owner, repo, branch, checked_at);
          INSERT OR IGNORE INTO gateway_counters (name, value) VALUES ('session', 0), ('token', 0);
          UPDATE gateway_counters SET value = MAX(value, COALESCE(
             (SELECT MAX(CAST(substr(id, 6) AS INTEGER)) FROM sessions
@@ -937,7 +1210,7 @@ impl Gateway {
             "version": env!("CARGO_PKG_VERSION"),
             "milestone": "M3",
             "tools": ["gateway_status", "session_declare", "instruction_confirm",
-                      "token_request", "token_consume",
+                      "token_request", "token_consume", "check_entrypoint_audit",
                       "github_commit", "github_issue_comment", "github_issue_close",
                       "session_close"],
             "github_write_proxy": {
@@ -952,6 +1225,12 @@ impl Gateway {
                 "target_precedence": "session declaration > token request > AI_GATEWAY_CI_REPO",
                 "default_target": inner.github.ci_target.as_ref().map(|(o, r, b)| format!("{o}/{r}@{b}")),
                 "lookup_failure_policy": "fail-closed: commit token refused with ci_status_unavailable",
+            },
+            "entrypoint_audit": {
+                "tool": "check_entrypoint_audit",
+                "purpose": "find test/check files no CI or script entrypoint reaches (orphan checks)",
+                "periodic": "commit token requests refresh the audit when the cached result is older than 7 days; orphan candidates then need orphan_check_ack naming one orphan path (remembered for the same orphan set)",
+                "lookup_failure_policy": "warn-only: an unavailable audit does not block commit tokens (unlike the CI status check), but the warning is returned and audit-logged",
             },
             "approval_required_actions": APPROVAL_REQUIRED_ACTIONS,
             "approval_channel": "local CLI only (ai-gateway approve <approval_id>); no MCP approve tool",
@@ -1147,6 +1426,145 @@ impl Gateway {
         })
     }
 
+    /// On-demand orphan-check audit (0.5.0). Read-only toward
+    /// GitHub; the result is stored and audit-logged, and the same
+    /// cached result feeds the commit-token gate.
+    fn run_entrypoint_audit(
+        &self,
+        p: CheckEntrypointAuditParams,
+        now: i64,
+    ) -> serde_json::Value {
+        let inner = self.inner.lock().unwrap();
+        let clean = |v: &Option<String>| {
+            v.clone()
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+        };
+        let mut session_target: Option<(String, String, String)> = None;
+        if let Some(session_id) = clean(&p.session_id) {
+            let loaded = match inner.load_session(&session_id) {
+                Ok(v) => v,
+                Err(_) => return Inner::audit_unavailable(),
+            };
+            let Some(session) = loaded else {
+                if inner
+                    .audit(
+                        now,
+                        Some(&session_id),
+                        "check_entrypoint_audit",
+                        None,
+                        "REJECTED",
+                        "unknown session_id",
+                        None,
+                        &serde_json::json!({"code": "unknown_session"}),
+                    )
+                    .is_err()
+                {
+                    return Inner::audit_unavailable();
+                }
+                return serde_json::json!({
+                    "verdict": "REJECTED", "code": "unknown_session",
+                    "reason": "unknown session_id; declare a session first or omit session_id",
+                });
+            };
+            if let (Some(o), Some(r)) = (clean(&session.ci_owner), clean(&session.ci_repo)) {
+                session_target = Some((
+                    o,
+                    r,
+                    clean(&session.ci_branch).unwrap_or_else(|| "main".into()),
+                ));
+            }
+        }
+        // Target precedence mirrors the CI lookup: session
+        // declaration > call parameters > AI_GATEWAY_CI_REPO.
+        let target = session_target.or_else(|| match (clean(&p.owner), clean(&p.repo)) {
+            (Some(o), Some(r)) => Some((
+                o,
+                r,
+                clean(&p.branch).unwrap_or_else(|| "main".into()),
+            )),
+            _ => inner.github.ci_target.clone(),
+        });
+        let Some((owner, repo, branch)) = target else {
+            if inner
+                .audit(
+                    now,
+                    p.session_id.as_deref(),
+                    "check_entrypoint_audit",
+                    None,
+                    "REJECTED",
+                    "no audit target",
+                    None,
+                    &serde_json::json!({"code": "entrypoint_audit_unavailable"}),
+                )
+                .is_err()
+            {
+                return Inner::audit_unavailable();
+            }
+            return serde_json::json!({
+                "verdict": "REJECTED", "code": "entrypoint_audit_unavailable",
+                "reason": "no audit target: pass a session that declared \
+                           github_owner/github_repo, pass owner/repo, or set \
+                           AI_GATEWAY_CI_REPO",
+            });
+        };
+        if !(valid_repo_part(&owner) && valid_repo_part(&repo) && valid_branch(&branch)) {
+            return serde_json::json!({
+                "verdict": "REJECTED", "code": "entrypoint_audit_unavailable",
+                "reason": "audit target is not a valid owner/repo/branch",
+            });
+        }
+        match fetch_entrypoint_audit(&inner.github, &owner, &repo, &branch) {
+            Err(e) => {
+                if inner
+                    .audit(
+                        now,
+                        p.session_id.as_deref(),
+                        "check_entrypoint_audit",
+                        None,
+                        "UNAVAILABLE",
+                        &e,
+                        None,
+                        &serde_json::json!({
+                            "target": format!("{owner}/{repo}@{branch}"),
+                            "lookup_error": e,
+                        }),
+                    )
+                    .is_err()
+                {
+                    return Inner::audit_unavailable();
+                }
+                serde_json::json!({
+                    "verdict": "REJECTED", "code": "entrypoint_audit_unavailable",
+                    "reason": format!("gateway could not audit {owner}/{repo}@{branch}: {e}"),
+                    "target": format!("{owner}/{repo}@{branch}"),
+                })
+            }
+            Ok(audit) => {
+                if inner
+                    .store_entrypoint_audit(
+                        now,
+                        p.session_id.as_deref(),
+                        &owner,
+                        &repo,
+                        &branch,
+                        &audit,
+                    )
+                    .is_err()
+                {
+                    return Inner::audit_unavailable();
+                }
+                let mut out = audit.to_json(&owner, &repo, &branch, now);
+                out["verdict"] = serde_json::json!("AUDITED");
+                out["next"] = serde_json::json!(
+                    "orphan_candidates가 있으면 진입점에 연결하거나, commit 토큰 요청에 \
+                     orphan_check_ack로 고아 경로를 명시해 인지한다"
+                );
+                out
+            }
+        }
+    }
+
     fn request_token(&self, p: TokenRequestParams, now: i64) -> serde_json::Value {
         let inner = self.inner.lock().unwrap();
 
@@ -1224,6 +1642,7 @@ impl Gateway {
             );
         }
 
+        let mut warnings: Vec<String> = Vec::new();
         // --- M2 pre-checks (design 9.4), commit tokens only. Hard
         // checks run before the approval gate: user approval never
         // overrides a forbidden term or inherited evidence.
@@ -1415,6 +1834,31 @@ impl Gateway {
                         }
                     }
                 }
+                // 6. Orphan-check entrypoint audit (0.5.0): refresh
+                // when the cached audit is stale; unacknowledged
+                // orphan candidates refuse the commit token, an
+                // unavailable audit only warns (module comment).
+                let orphan_ack = p.orphan_check_ack.clone().unwrap_or_default();
+                match inner.entrypoint_gate(
+                    now, &p.session_id, &owner, &repo, &branch, &orphan_ack,
+                ) {
+                    Err(_) => return Inner::audit_unavailable(),
+                    Ok(Ok(Some(warning))) => warnings.push(warning),
+                    Ok(Ok(None)) => {}
+                    Ok(Err((orphans, entrypoints))) => {
+                        return inner.reject_token_request_detail(
+                            now, &p, "orphan_checks_unacknowledged",
+                            "entrypoint audit found check files no CI/script entrypoint                              reaches; connect them to an entrypoint, or acknowledge by                              naming an orphan path in orphan_check_ack",
+                            serde_json::json!({
+                                "check": "orphan_check_entrypoint",
+                                "source": "gateway_api",
+                                "lookup_target": format!("{owner}/{repo}@{branch}"),
+                                "orphan_candidates": orphans,
+                                "entrypoints_checked": entrypoints,
+                            }),
+                        );
+                    }
+                }
             }
         }
 
@@ -1579,7 +2023,7 @@ impl Gateway {
                 return Inner::audit_unavailable();
             }
         };
-        serde_json::json!({
+        let mut issued_json = serde_json::json!({
             "verdict": "ISSUED",
             "token_id": token_id,
             "token": token_plain,
@@ -1588,7 +2032,11 @@ impl Gateway {
             "base_sha": p.base_sha,
             "expires_at": expires_at,
             "next": "쓰기 시점에 token_consume으로 검증·소진한다. 토큰은 1회용이다",
-        })
+        });
+        if !warnings.is_empty() {
+            issued_json["warnings"] = serde_json::json!(warnings);
+        }
+        issued_json
     }
 
     fn consume_token(&self, p: TokenConsumeParams, now: i64) -> serde_json::Value {
@@ -1870,6 +2318,507 @@ fn ci_failure_streaks(
         });
     }
     Ok(out)
+}
+
+// ---- Entrypoint audit (0.5.0): orphan check detection ----
+//
+// Audit finding (byeolmuri-history-audit, proposal 2): check files
+// can sit in a repository for weeks without any CI or script
+// entrypoint executing them (별무리's two ledger tests, the
+// ui-visual-evidence workflow). A written rule cannot notice its
+// own non-execution, so the gateway audits reachability itself:
+// it fetches the repository tree and the entrypoint files
+// (workflows, package.json, Make/just/Task files, CI configs, and
+// scripts those entrypoints reference) directly from the GitHub
+// API — caller-reported file lists are never trusted — and
+// classifies every check file as reached, possibly reached
+// (dynamic reference), or an orphan candidate.
+//
+// False positives are handled honestly rather than hidden:
+// - a glob pattern in an entrypoint that matches the file counts
+//   as reached (the pattern is reported);
+// - a bare test-runner invocation counts as reaching the files
+//   that runner auto-discovers (cargo test -> crate tests/*.rs,
+//   go test -> *_test.go, pytest/node --test/vitest/jest with no
+//   explicit file argument -> their default discovery sets);
+// - a directory passed as an argument to some other command is
+//   "possibly reached" (dynamic), not an orphan;
+// - entrypoint files that could not be fetched are listed, and
+//   orphans found in that state do not gate commit tokens.
+//
+// Gating policy: this is a hygiene signal, not a safety boundary,
+// so it is deliberately softer than the CI status check. A commit
+// token request refreshes the audit when the cached result for
+// the target is older than ENTRYPOINT_AUDIT_FRESH_SECONDS; if the
+// refresh fails, the token still issues with a warning (returned
+// and audit-logged). If orphan candidates exist, the request must
+// carry orphan_check_ack naming one orphan path; the
+// acknowledgement is remembered for the identical orphan set, so
+// the same known orphans do not tax every commit, but a changed
+// orphan set asks again. check_entrypoint_audit runs the same
+// audit on demand.
+
+const ENTRYPOINT_AUDIT_FRESH_SECONDS: i64 = 7 * 24 * 60 * 60;
+const MAX_ENTRYPOINT_FILES: usize = 120;
+
+#[derive(Debug, Clone)]
+struct OrphanCheck {
+    path: String,
+    note: String,
+}
+
+#[derive(Debug, Clone)]
+struct EntrypointAudit {
+    tree_sha: String,
+    truncated: bool,
+    check_files: Vec<String>,
+    entrypoints: Vec<String>,
+    entrypoint_fetch_failures: Vec<String>,
+    reached: Vec<OrphanCheck>,
+    possibly_reached: Vec<OrphanCheck>,
+    orphans: Vec<OrphanCheck>,
+}
+
+impl EntrypointAudit {
+    fn orphan_paths(&self) -> Vec<String> {
+        self.orphans.iter().map(|o| o.path.clone()).collect()
+    }
+    fn to_json(&self, owner: &str, repo: &str, branch: &str, checked_at: i64) -> serde_json::Value {
+        let items = |v: &[OrphanCheck]| {
+            v.iter()
+                .map(|o| serde_json::json!({"path": o.path, "note": o.note}))
+                .collect::<Vec<_>>()
+        };
+        serde_json::json!({
+            "target": format!("{owner}/{repo}@{branch}"),
+            "tree_sha": self.tree_sha,
+            "tree_truncated": self.truncated,
+            "checked_at": checked_at,
+            "check_files": self.check_files,
+            "entrypoints_checked": self.entrypoints,
+            "entrypoint_fetch_failures": self.entrypoint_fetch_failures,
+            "reached": items(&self.reached),
+            "possibly_reached": items(&self.possibly_reached),
+            "orphan_candidates": items(&self.orphans),
+            "orphan_count": self.orphans.len(),
+        })
+    }
+}
+
+/// Code-file extensions a check file can have. Data/fixture files
+/// under tests/ (json, snapshots, images) are not checks.
+fn is_code_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rsplit('.').next() {
+        Some(ext) if ext != name => matches!(
+            ext.to_lowercase().as_str(),
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go"
+                | "java" | "kt" | "kts" | "cs" | "rb" | "php" | "sh" | "ps1"
+                | "c" | "cc" | "cpp" | "swift" | "scala" | "ex" | "exs" | "erl"
+        ),
+        _ => false,
+    }
+}
+
+/// Support files that live beside tests but are not themselves
+/// checks (fixtures, helpers, conftest).
+fn is_test_support_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    name == "conftest.py"
+        || name.starts_with("test_helper")
+        || name.starts_with("test-helpers")
+        || name.contains(".fixture.")
+        || path.contains("/fixtures/")
+        || path.contains("/__fixtures__/")
+        || path.contains("/testdata/")
+        || path.contains("/snapshots/")
+        || path.contains("/__snapshots__/")
+}
+
+fn is_check_file(path: &str) -> bool {
+    if !is_code_file(path) || is_test_support_file(path) {
+        return false;
+    }
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower).to_string();
+    let in_test_dir = lower.split('/').any(|seg| {
+        matches!(seg, "tests" | "test" | "__tests__" | "spec" | "specs")
+    });
+    let name_pattern = name.contains(".test.")
+        || name.contains(".spec.")
+        || name.contains("_test.")
+        || name.starts_with("test_")
+        || name.starts_with("test-")
+        || name.ends_with("test.java")
+        || name.ends_with("tests.java")
+        || name.ends_with("test.kt")
+        || name.ends_with("tests.kt")
+        || name.ends_with("test.cs")
+        || name.ends_with("tests.cs")
+        || name.contains(".tests.");
+    in_test_dir || name_pattern
+}
+
+/// Primary entrypoints: files whose contents decide what runs.
+fn is_entrypoint_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    (path.starts_with(".github/workflows/")
+        && (name.ends_with(".yml") || name.ends_with(".yaml")))
+        || name == "package.json"
+        || matches!(
+            name,
+            "Makefile" | "makefile" | "GNUmakefile" | "justfile" | "Justfile"
+                | "Taskfile.yml" | "Taskfile.yaml" | ".gitlab-ci.yml"
+                | "azure-pipelines.yml" | "Jenkinsfile" | "bitbucket-pipelines.yml"
+        )
+        || path == ".circleci/config.yml"
+}
+
+/// Scripts are secondary entrypoints: they only count when a
+/// primary entrypoint references them (workflow -> script -> test).
+/// An unreferenced script referencing a test proves nothing.
+fn is_script_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    (path.starts_with("scripts/") || path.contains("/scripts/"))
+        && [".sh", ".ps1", ".bat", ".cmd", ".py", ".mjs", ".js", ".ts", ".rb"]
+            .iter()
+            .any(|e| name.ends_with(e))
+}
+
+/// Wildcard match where `*` stays inside one path segment and `**`
+/// crosses segments. `?` matches one non-separator character.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    fn inner(p: &[u8], t: &[u8]) -> bool {
+        if p.is_empty() {
+            return t.is_empty();
+        }
+        if p.starts_with(b"**/") {
+            // **/ matches zero or more leading segments.
+            if inner(&p[3..], t) {
+                return true;
+            }
+            return match t.iter().position(|&c| c == b'/') {
+                Some(i) => inner(p, &t[i + 1..]),
+                None => false,
+            };
+        }
+        if p.starts_with(b"**") {
+            for i in 0..=t.len() {
+                if inner(&p[2..], &t[i..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if p[0] == b'*' {
+            for i in 0..=t.len() {
+                if i > 0 && t[i - 1] == b'/' {
+                    break;
+                }
+                if inner(&p[1..], &t[i..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if t.is_empty() {
+            return false;
+        }
+        if p[0] == b'?' {
+            return t[0] != b'/' && inner(&p[1..], &t[1..]);
+        }
+        p[0] == t[0] && inner(&p[1..], &t[1..])
+    }
+    inner(pattern.as_bytes(), text.as_bytes())
+}
+
+/// Tokens of an entrypoint corpus (split on whitespace and quoting
+/// punctuation), trimmed of leading ./ and trailing punctuation.
+fn corpus_tokens(corpus: &str) -> Vec<String> {
+    corpus
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}'
+                    | ',' | ';' | '|' | '<' | '>' | '=' | ':')
+        })
+        .map(|t| {
+            t.trim_start_matches("./")
+                .trim_end_matches(['.', ')', ']', '}', '"', '\'', '`'])
+                .to_string()
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// A corpus line invokes `runner` without naming an explicit check
+/// file, i.e. the runner's own discovery decides what runs. A line
+/// naming a specific file (node --test tests/ui.test.mjs) reaches
+/// only that file, which the direct-reference rule already covers;
+/// treating it as discovery is exactly how 별무리's ledger tests
+/// would have been missed.
+fn bare_runner_invoked(corpus_lower: &str, runners: &[&str], file_markers: &[&str]) -> bool {
+    corpus_lower.lines().any(|line| {
+        runners.iter().any(|r| line.contains(r))
+            && !file_markers.iter().any(|m| line.contains(m))
+    })
+}
+
+/// Reached via a test runner's default discovery, gated on the
+/// runner actually being invoked by some entrypoint.
+fn runner_discovery_note(
+    path: &str,
+    corpus_lower: &str,
+    all_paths: &[String],
+) -> Option<&'static str> {
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    // Rust: <crate>/tests/*.rs runs under cargo test.
+    if name.ends_with(".rs") {
+        if let Some(idx) = lower.rfind("/tests/") {
+            let crate_dir = &path[..idx];
+            let manifest = if crate_dir.is_empty() {
+                "Cargo.toml".to_string()
+            } else {
+                format!("{crate_dir}/Cargo.toml")
+            };
+            let direct_child = !path[idx + 7..].contains('/');
+            if direct_child
+                && all_paths.iter().any(|p| p == &manifest)
+                && (corpus_lower.contains("cargo test")
+                    || corpus_lower.contains("cargo nextest"))
+            {
+                return Some("cargo test auto-discovers crate tests/*.rs");
+            }
+        }
+        if lower.starts_with("tests/") && all_paths.iter().any(|p| p == "Cargo.toml")
+            && (corpus_lower.contains("cargo test")
+                || corpus_lower.contains("cargo nextest"))
+        {
+            return Some("cargo test auto-discovers crate tests/*.rs");
+        }
+    }
+    if name.ends_with("_test.go") && corpus_lower.contains("go test") {
+        return Some("go test auto-discovers *_test.go");
+    }
+    if (name.starts_with("test_") || name.ends_with("_test.py"))
+        && bare_runner_invoked(
+            corpus_lower,
+            &["pytest", "unittest discover", "python -m unittest"],
+            &[".py"],
+        )
+    {
+        return Some("pytest/unittest discovery (no explicit file argument)");
+    }
+    if (name.contains(".test.") || name.contains(".spec."))
+        && bare_runner_invoked(
+            corpus_lower,
+            &["vitest", "jest", "node --test"],
+            &[".test.", ".spec."],
+        )
+    {
+        return Some("JS test runner discovery (no explicit file argument)");
+    }
+    if lower.contains("src/test/")
+        && ["mvn test", "mvn verify", "./mvnw", "gradle test", "gradlew test", "./gradlew"]
+            .iter()
+            .any(|r| corpus_lower.contains(r))
+    {
+        return Some("Maven/Gradle test auto-discovers src/test");
+    }
+    if (name.ends_with("tests.cs") || name.ends_with("test.cs"))
+        && corpus_lower.contains("dotnet test")
+    {
+        return Some("dotnet test auto-discovers test projects");
+    }
+    None
+}
+
+/// Classify check files against the entrypoint corpus.
+fn classify_check_files(
+    check_files: &[String],
+    corpus: &str,
+    all_paths: &[String],
+) -> (Vec<OrphanCheck>, Vec<OrphanCheck>, Vec<OrphanCheck>) {
+    let corpus_lower = corpus.to_lowercase();
+    let tokens = corpus_tokens(corpus);
+    let globs: Vec<&String> = tokens
+        .iter()
+        .filter(|t| t.contains('*') && (t.contains('/') || t.contains('.')))
+        .collect();
+    let mut reached = Vec::new();
+    let mut possibly = Vec::new();
+    let mut orphans = Vec::new();
+    for path in check_files {
+        let basename = path.rsplit('/').next().unwrap_or(path);
+        if corpus.contains(path.as_str()) || corpus.contains(basename) {
+            reached.push(OrphanCheck {
+                path: path.clone(),
+                note: "referenced by name in an entrypoint".into(),
+            });
+            continue;
+        }
+        if let Some(pattern) = globs.iter().find(|g| glob_match(g, path)) {
+            reached.push(OrphanCheck {
+                path: path.clone(),
+                note: format!("matched by entrypoint glob {pattern}"),
+            });
+            continue;
+        }
+        if let Some(note) = runner_discovery_note(path, &corpus_lower, all_paths) {
+            reached.push(OrphanCheck {
+                path: path.clone(),
+                note: note.into(),
+            });
+            continue;
+        }
+        // Directory passed as a whole argument (not merely a prefix
+        // of a longer referenced path): something dynamic may run
+        // everything under it. Honest "possibly", not an orphan.
+        let parent = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let dir_argument = !parent.is_empty()
+            && tokens.iter().any(|t| {
+                t == parent || t.trim_end_matches('/') == parent && t.ends_with('/')
+            });
+        if dir_argument {
+            possibly.push(OrphanCheck {
+                path: path.clone(),
+                note: format!(
+                    "directory {parent}/ is passed as an argument; dynamic execution cannot be ruled out"
+                ),
+            });
+            continue;
+        }
+        orphans.push(OrphanCheck {
+            path: path.clone(),
+            note: "no entrypoint references it, no glob matches it, and no invoked runner auto-discovers it".into(),
+        });
+    }
+    (reached, possibly, orphans)
+}
+
+/// Raw-content GET (entrypoint file bodies). Same credential rules
+/// as ci_api_get: header only, never logged or returned.
+fn github_api_get_text(config: &GithubConfig, path: &str) -> Result<String, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+    let url = format!("{}{}", config.api_base, path);
+    let mut req = agent
+        .get(&url)
+        .set("Accept", "application/vnd.github.raw+json")
+        .set("X-GitHub-Api-Version", "2022-11-28")
+        .set("User-Agent", "ai-gateway");
+    if let Some(token) = &config.token {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    match req.call() {
+        Ok(resp) => resp
+            .into_string()
+            .map_err(|_| "GitHub contents response was not readable text".to_string()),
+        Err(ureq::Error::Status(code, _)) => {
+            Err(format!("GitHub contents lookup returned HTTP {code}"))
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format!("GitHub contents lookup transport error: {}", t.kind()))
+        }
+    }
+}
+
+/// Fetch the tree + entrypoint contents from GitHub and classify.
+/// Err means the audit could not run at all (tree lookup failed);
+/// individual entrypoint fetch failures are reported inside the
+/// result instead of failing the whole audit.
+fn fetch_entrypoint_audit(
+    config: &GithubConfig,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Result<EntrypointAudit, String> {
+    let tree_path = format!("/repos/{owner}/{repo}/git/trees/{branch}?recursive=1");
+    let body = ci_api_get(config, &tree_path)
+        .map_err(|e| e.replace("GitHub Actions", "GitHub tree"))?;
+    let tree_sha = body["sha"].as_str().unwrap_or_default().to_string();
+    let truncated = body["truncated"].as_bool().unwrap_or(false);
+    let entries = body["tree"]
+        .as_array()
+        .ok_or("GitHub tree response had no tree array")?;
+    let mut all_paths: Vec<String> = Vec::new();
+    for entry in entries {
+        if entry["type"].as_str() == Some("blob") {
+            if let Some(path) = entry["path"].as_str() {
+                all_paths.push(path.to_string());
+            }
+        }
+    }
+    let check_files: Vec<String> = all_paths
+        .iter()
+        .filter(|p| is_check_file(p))
+        .cloned()
+        .collect();
+    let mut entrypoints: Vec<String> = all_paths
+        .iter()
+        .filter(|p| is_entrypoint_file(p))
+        .cloned()
+        .collect();
+    entrypoints.truncate(MAX_ENTRYPOINT_FILES);
+    let mut corpus = String::new();
+    let mut fetch_failures: Vec<String> = Vec::new();
+    let fetch_into = |path: &str,
+                      corpus: &mut String,
+                      failures: &mut Vec<String>| {
+        let encoded = path
+            .split('/')
+            .map(percent_encode)
+            .collect::<Vec<_>>()
+            .join("/");
+        let url = format!(
+            "/repos/{owner}/{repo}/contents/{encoded}?ref={}",
+            percent_encode(branch)
+        );
+        match github_api_get_text(config, &url) {
+            Ok(text) => {
+                corpus.push('\n');
+                corpus.push_str(&text);
+            }
+            Err(_) => failures.push(path.to_string()),
+        }
+    };
+    for path in &entrypoints {
+        fetch_into(path, &mut corpus, &mut fetch_failures);
+    }
+    // Second level: scripts a primary entrypoint references.
+    let referenced_scripts: Vec<String> = all_paths
+        .iter()
+        .filter(|p| is_script_file(p))
+        .filter(|p| {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            corpus.contains(p.as_str()) || corpus.contains(base)
+        })
+        .take(MAX_ENTRYPOINT_FILES)
+        .cloned()
+        .collect();
+    for path in &referenced_scripts {
+        fetch_into(path, &mut corpus, &mut fetch_failures);
+        entrypoints.push(path.clone());
+    }
+    let (reached, possibly_reached, orphans) =
+        classify_check_files(&check_files, &corpus, &all_paths);
+    Ok(EntrypointAudit {
+        tree_sha,
+        truncated,
+        check_files,
+        entrypoints,
+        entrypoint_fetch_failures: fetch_failures,
+        reached,
+        possibly_reached,
+        orphans,
+    })
+}
+
+fn orphan_set_hash(orphan_paths: &[String]) -> String {
+    let mut sorted = orphan_paths.to_vec();
+    sorted.sort();
+    sha256_hex(sorted.join("\n").as_bytes())
 }
 
 fn ack_recognizes(ack: &str) -> bool {
@@ -2894,7 +3843,7 @@ impl Gateway {
         self.confirm(p, now_unix()).to_string()
     }
 
-    #[tool(description = "Request a single-use write token for one action (file_write, commit, issue_comment, issue_close, policy_change) bound to paths and base_sha. Requires a confirmed session. Commit requests run five pre-checks (forbidden terms, deletion/move, evidence inheritance, policy premise, consecutive CI failure). issue_close, policy_change, and deletion/move writes need a user approval_id from the local CLI.")]
+    #[tool(description = "Request a single-use write token for one action (file_write, commit, issue_comment, issue_close, policy_change) bound to paths and base_sha. Requires a confirmed session. Commit requests run five pre-checks (forbidden terms, deletion/move, evidence inheritance, policy premise, consecutive CI failure) plus the orphan-check entrypoint audit gate (orphan_check_ack). issue_close, policy_change, and deletion/move writes need a user approval_id from the local CLI.")]
     fn token_request(&self, Parameters(p): Parameters<TokenRequestParams>) -> String {
         self.request_token(p, now_unix()).to_string()
     }
@@ -2902,6 +3851,11 @@ impl Gateway {
     #[tool(description = "Verify and burn a token at write time. Reuse, expiry, out-of-scope paths, action/session mismatch, and base SHA changes are refused.")]
     fn token_consume(&self, Parameters(p): Parameters<TokenConsumeParams>) -> String {
         self.consume_token(p, now_unix()).to_string()
+    }
+
+    #[tool(description = "Audit check-file reachability: the gateway fetches the repository tree and entrypoint files (workflows, package.json, Make/just/Task files, CI configs, referenced scripts) from GitHub itself and reports test/check files no entrypoint reaches (orphan checks), with glob and runner auto-discovery accounted for. Target precedence: session declaration > owner/repo parameters > AI_GATEWAY_CI_REPO. Commit token requests refresh this audit when the cached result is older than 7 days and refuse unacknowledged orphan candidates.")]
+    fn check_entrypoint_audit(&self, Parameters(p): Parameters<CheckEntrypointAuditParams>) -> String {
+        self.run_entrypoint_audit(p, now_unix()).to_string()
     }
 
     #[tool(description = "Proxy a GitHub commit through the gateway: consumes a commit token, re-runs the hard pre-checks on the execution payload, verifies the remote branch HEAD still equals base_sha, then creates blobs/tree/commit and moves the ref via the GitHub API using the gateway-held credential. Deletion commits need a token issued with user approval. Refusals before the write do not burn the token; an API failure after the burn leaves it burned. Optional idempotency_key replays a completed execution.")]
@@ -3914,6 +4868,10 @@ mod tests {
         ci_runs: (u16, serde_json::Value),
         /// Body for GET .../actions/runs/{id}/jobs...
         ci_jobs: serde_json::Value,
+        /// (HTTP status, body) for GET .../git/trees/...
+        tree: (u16, serde_json::Value),
+        /// Raw bodies for GET .../contents/{path} (entrypoint audit).
+        contents: std::collections::HashMap<String, String>,
     }
 
     fn ci_runs_json(runs: &[(&str, &str)]) -> serde_json::Value {
@@ -3949,6 +4907,10 @@ mod tests {
             blob_count: 0,
             ci_runs: (200, ci_runs_json(&[("Native CI", "success")])),
             ci_jobs: serde_json::json!({"jobs": []}),
+            tree: (200, serde_json::json!({
+                "sha": "tree-empty", "truncated": false, "tree": [],
+            })),
+            contents: std::collections::HashMap::new(),
         }));
         let shared = state.clone();
         std::thread::spawn(move || {
@@ -4003,52 +4965,60 @@ mod tests {
                     .find(|l| l.to_lowercase().starts_with("authorization:"))
                     .map(|l| l.trim().to_string())
                     .unwrap_or_default();
-                let (status, payload) = {
+                let (status, payload): (u16, String) = {
                     let mut st = shared.lock().unwrap();
                     st.requests
                         .push((method.clone(), path.clone(), auth, body.clone()));
-                    if method == "GET" && path.contains("/actions/runs/") && path.contains("/jobs") {
-                        (200, st.ci_jobs.clone())
+                    if method == "GET" && path.contains("/git/trees/") {
+                        (st.tree.0, st.tree.1.to_string())
+                    } else if method == "GET" && path.contains("/contents/") {
+                        let raw = path.split("/contents/").nth(1).unwrap_or("");
+                        let key = raw.split('?').next().unwrap_or("");
+                        match st.contents.get(key) {
+                            Some(text) => (200, text.clone()),
+                            None => (404, serde_json::json!({"message": "not found"}).to_string()),
+                        }
+                    } else if method == "GET" && path.contains("/actions/runs/") && path.contains("/jobs") {
+                        (200, st.ci_jobs.to_string())
                     } else if method == "GET" && path.contains("/actions/runs") {
-                        st.ci_runs.clone()
+                        (st.ci_runs.0, st.ci_runs.1.to_string())
                     } else if method == "GET" && path.contains("/git/ref/heads/") {
-                        (200, serde_json::json!({"object": {"sha": st.head}}))
+                        (200, serde_json::json!({"object": {"sha": st.head}}).to_string())
                     } else if method == "GET" && path.contains("/git/commits/") {
-                        (200, serde_json::json!({"tree": {"sha": "tree-base"}}))
+                        (200, serde_json::json!({"tree": {"sha": "tree-base"}}).to_string())
                     } else if method == "POST" && path.ends_with("/git/blobs") {
                         st.blob_count += 1;
-                        (201, serde_json::json!({"sha": format!("blob-{}", st.blob_count)}))
+                        (201, serde_json::json!({"sha": format!("blob-{}", st.blob_count)}).to_string())
                     } else if method == "POST" && path.ends_with("/git/trees") {
-                        (201, serde_json::json!({"sha": "tree-new"}))
+                        (201, serde_json::json!({"sha": "tree-new"}).to_string())
                     } else if method == "POST" && path.ends_with("/git/commits") {
-                        (201, serde_json::json!({"sha": "dddddddddddddddddddddddddddddddddddddddd"}))
+                        (201, serde_json::json!({"sha": "dddddddddddddddddddddddddddddddddddddddd"}).to_string())
                     } else if method == "PATCH" && path.contains("/git/refs/heads/") {
                         if st.fail_update_ref {
-                            (500, serde_json::json!({"message": "boom"}))
+                            (500, serde_json::json!({"message": "boom"}).to_string())
                         } else {
-                            (200, serde_json::json!({"object": {"sha": "dddddddddddddddddddddddddddddddddddddddd"}}))
+                            (200, serde_json::json!({"object": {"sha": "dddddddddddddddddddddddddddddddddddddddd"}}).to_string())
                         }
                     } else if method == "GET" && path.contains("/issues/") {
                         (200, serde_json::json!({
                             "state": st.issue_state,
                             "html_url": "https://example.invalid/issues/42",
-                        }))
+                        }).to_string())
                     } else if method == "POST" && path.ends_with("/comments") {
                         (201, serde_json::json!({
                             "id": 7,
                             "html_url": "https://example.invalid/issues/42#issuecomment-7",
-                        }))
+                        }).to_string())
                     } else if method == "PATCH" && path.contains("/issues/") {
                         st.issue_state = "closed".to_string();
                         (200, serde_json::json!({
                             "state": "closed",
                             "html_url": "https://example.invalid/issues/42",
-                        }))
+                        }).to_string())
                     } else {
-                        (404, serde_json::json!({"message": "not found"}))
+                        (404, serde_json::json!({"message": "not found"}).to_string())
                     }
                 };
-                let payload = payload.to_string();
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -4165,7 +5135,7 @@ mod tests {
             .requests
             .iter()
             .all(|(m, path, auth, _)| m == "GET"
-                && path.contains("/actions/runs")
+                && (path.contains("/actions/runs") || path.contains("/git/trees/"))
                 && auth.is_empty()));
         // Token is still usable.
         let v = consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW);
@@ -4213,7 +5183,8 @@ mod tests {
             .unwrap()
             .requests
             .iter()
-            .all(|(m, path, _, _)| m == "GET" && path.contains("/actions/runs")));
+            .all(|(m, path, _, _)| m == "GET"
+                && (path.contains("/actions/runs") || path.contains("/git/trees/"))));
     }
 
     #[test]
@@ -4870,5 +5841,202 @@ mod tests {
             v["lookup_target"],
             "ThunderstrikerAsterism/7f3c9a82e6d14b50@main"
         );
+    }
+    // ---- 0.5.0: orphan-check entrypoint audit (audit proposal 2) ----
+
+    fn set_tree(mock: &MockGithub, paths: &[&str], contents: &[(&str, &str)]) {
+        let mut st = mock.state.lock().unwrap();
+        st.tree = (
+            200,
+            serde_json::json!({
+                "sha": "tree-audit", "truncated": false,
+                "tree": paths.iter().map(|p| serde_json::json!({
+                    "path": p, "type": "blob",
+                })).collect::<Vec<_>>(),
+            }),
+        );
+        st.contents = contents
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+    }
+
+    fn audit_params(session: Option<&str>) -> CheckEntrypointAuditParams {
+        CheckEntrypointAuditParams {
+            session_id: session.map(|s| s.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn entrypoint_audit_detects_orphan_beside_referenced_check() {
+        // 별무리 ledger-test shape: package.json names one test
+        // file explicitly; the other exists but nothing runs it.
+        let mock = mock_github(SHA);
+        set_tree(
+            &mock,
+            &[
+                "package.json",
+                ".github/workflows/ci.yml",
+                "tests/ui-visual.test.mjs",
+                "tests/ledger-parity.test.mjs",
+                "tests/fixtures/sample.json",
+                "src/main.rs",
+            ],
+            &[
+                (
+                    "package.json",
+                    r#"{"scripts":{"test":"node --test tests/ui-visual.test.mjs"}}"#,
+                ),
+                (".github/workflows/ci.yml", "jobs:\n  test:\n    steps:\n      - run: npm test\n"),
+            ],
+        );
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let v = g.run_entrypoint_audit(audit_params(None), NOW);
+        assert_eq!(v["verdict"], "AUDITED", "{v}");
+        assert_eq!(v["orphan_count"], 1, "{v}");
+        assert_eq!(v["orphan_candidates"][0]["path"], "tests/ledger-parity.test.mjs");
+        assert_eq!(v["reached"][0]["path"], "tests/ui-visual.test.mjs");
+        // Fixture data under tests/ is not a check file.
+        assert!(!v["check_files"].to_string().contains("sample.json"), "{v}");
+        assert_eq!(audit_count(&g, "check_entrypoint_audit", "AUDITED"), 1);
+    }
+
+    #[test]
+    fn entrypoint_audit_glob_and_runner_discovery_reach_checks() {
+        // Glob reference reaches everything it matches.
+        let mock = mock_github(SHA);
+        set_tree(
+            &mock,
+            &["package.json", "tests/a.test.mjs", "tests/b.test.mjs"],
+            &[(
+                "package.json",
+                r#"{"scripts":{"test":"node --test tests/*.test.mjs"}}"#,
+            )],
+        );
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let v = g.run_entrypoint_audit(audit_params(None), NOW);
+        assert_eq!(v["orphan_count"], 0, "{v}");
+        assert!(v["reached"].to_string().contains("glob"), "{v}");
+
+        // cargo test auto-discovers crate integration tests.
+        let mock = mock_github(SHA);
+        set_tree(
+            &mock,
+            &[
+                "Cargo.toml",
+                ".github/workflows/ci.yml",
+                "tests/integration.rs",
+                "src/main.rs",
+            ],
+            &[(".github/workflows/ci.yml", "steps:\n  - run: cargo test\n")],
+        );
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let v = g.run_entrypoint_audit(audit_params(None), NOW);
+        assert_eq!(v["orphan_count"], 0, "{v}");
+
+        // Directory passed to a custom runner: possibly reached,
+        // not an orphan (dynamic execution cannot be ruled out).
+        let mock = mock_github(SHA);
+        set_tree(
+            &mock,
+            &[".github/workflows/ci.yml", "scripts/run-checks.mjs", "tests/a.test.mjs"],
+            &[
+                (".github/workflows/ci.yml", "steps:\n  - run: node scripts/run-checks.mjs tests/\n"),
+                ("scripts/run-checks.mjs", "// custom runner\n"),
+            ],
+        );
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let v = g.run_entrypoint_audit(audit_params(None), NOW);
+        assert_eq!(v["orphan_count"], 0, "{v}");
+        assert_eq!(v["possibly_reached"][0]["path"], "tests/a.test.mjs", "{v}");
+    }
+
+    #[test]
+    fn orphan_gate_requires_ack_then_remembers_it() {
+        let mock = mock_github(SHA);
+        set_tree(
+            &mock,
+            &["package.json", "tests/ui.test.mjs", "tests/orphan.test.mjs"],
+            &[(
+                "package.json",
+                r#"{"scripts":{"test":"node --test tests/ui.test.mjs"}}"#,
+            )],
+        );
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let id = confirmed(&g);
+        // First commit request auto-runs the audit and is refused.
+        let v = g.request_token(commit_params(&id), NOW);
+        assert_eq!(v["code"], "orphan_checks_unacknowledged", "{v}");
+        assert_eq!(v["orphan_candidates"][0], "tests/orphan.test.mjs");
+        // Vague ack naming no orphan: still refused.
+        let mut p = commit_params(&id);
+        p.orphan_check_ack = Some("고아 검사 인지하고 있음".into());
+        assert_eq!(
+            g.request_token(p, NOW)["code"],
+            "orphan_checks_unacknowledged"
+        );
+        // Ack naming the orphan: issued.
+        let mut p = commit_params(&id);
+        p.orphan_check_ack =
+            Some("tests/orphan.test.mjs 고아 검사 인지, 진입점 연결 예정".into());
+        assert_eq!(g.request_token(p, NOW)["verdict"], "ISSUED");
+        // Same orphan set: acknowledgement is remembered, no tax
+        // on every commit.
+        assert_eq!(
+            g.request_token(commit_params(&id), NOW)["verdict"],
+            "ISSUED"
+        );
+        assert_eq!(audit_count(&g, "check_entrypoint_audit", "ACKNOWLEDGED"), 1);
+    }
+
+    #[test]
+    fn entrypoint_audit_lookup_failure_warns_but_does_not_block() {
+        let mock = mock_github(SHA);
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.tree = (403, serde_json::json!({"message": "rate limited"}));
+        }
+        let g = gateway_with_mock(":memory:", &mock, None);
+        // On-demand audit reports the failure honestly.
+        let v = g.run_entrypoint_audit(audit_params(None), NOW);
+        assert_eq!(v["code"], "entrypoint_audit_unavailable", "{v}");
+        // Commit token still issues (warn-only), with the warning
+        // returned and audit-logged. Unlike CI status, an unknown
+        // orphan state is not a safety boundary.
+        let id = confirmed(&g);
+        let v = g.request_token(commit_params(&id), NOW);
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        assert!(
+            v["warnings"].to_string().contains("entrypoint audit"),
+            "{v}"
+        );
+        assert!(audit_count(&g, "check_entrypoint_audit", "UNAVAILABLE") >= 1);
+    }
+
+    #[test]
+    fn entrypoint_audit_session_target_wins() {
+        let mock = mock_github(SHA);
+        set_tree(&mock, &["tests/orphan.test.mjs"], &[]);
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let v = g.declare(
+            SessionDeclareParams {
+                goal: "audit target binding".into(),
+                scope_paths: vec!["src".into()],
+                forbidden: vec![],
+                base_sha: SHA.into(),
+                github_owner: Some("ThunderstrikerAsterism".into()),
+                github_repo: Some("7f3c9a82e6d14b50".into()),
+                github_branch: Some("main".into()),
+            },
+            NOW,
+        );
+        let id = v["session_id"].as_str().unwrap().to_string();
+        let mut p = audit_params(Some(&id));
+        p.owner = Some("someone".into());
+        p.repo = Some("clean-repo".into());
+        let v = g.run_entrypoint_audit(p, NOW);
+        assert_eq!(v["target"], "ThunderstrikerAsterism/7f3c9a82e6d14b50@main", "{v}");
+        assert_eq!(v["orphan_count"], 1, "{v}");
     }
 }

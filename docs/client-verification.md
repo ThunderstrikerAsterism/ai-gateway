@@ -374,3 +374,34 @@ Muse Code/Claude Code 연결과 실제 별무리 작업 1건의 게이트 경유
 - 상태: 목 서버 단위 테스트 39개 통과까지만 검증됐다. 사용자 PC
   실클라이언트 재검증은 NOT_VERIFIED이며, 이전 SHA의 PASS를 승계하지
   않는다.
+
+### 0.5.0 고아 검사 진입점 감사 (2026-12-17 구현, 실클라이언트 재검증 NOT_VERIFIED)
+
+과거 이력 전수감사 제안 2순위. 검사 파일이 있어도 CI·스크립트
+진입점에서 실행되지 않는 고아 검사를 게이트가 직접 감사한다.
+도구가 9개에서 10개로 늘었다(`check_entrypoint_audit` 추가).
+4.1의 도구 목록 기대값은 0.5.0부터 10개다.
+
+- 수동 감사: `check_entrypoint_audit`를 호출하면 게이트가 저장소
+  트리와 진입점 파일(워크플로, package.json, Makefile/justfile/
+  Taskfile, CI 설정, 진입점이 참조하는 스크립트)을 GitHub에서 직접
+  조회해 `orphan_candidates`, `possibly_reached`(디렉터리 인자 등
+  동적 실행 가능), `entrypoints_checked`를 반환한다. 대상 우선순위는
+  세션 선언 > 인자(owner/repo/branch) > `AI_GATEWAY_CI_REPO`.
+- 주기 감사: commit 토큰 요청 시 캐시된 감사 결과가 7일보다
+  오래됐으면 자동으로 다시 감사한다. 고아 후보가 있으면
+  `orphan_checks_unacknowledged`로 거부되고, `orphan_check_ack`에
+  고아 경로를 명시한 인지 문구로 재요청하면 발급된다. 인지는 같은
+  고아 집합에 대해 기억된다.
+- 조회 실패 시에는 토큰을 막지 않고 응답 `warnings`에 경고를 담는다
+  (warn-only. CI 상태 조회의 fail-closed와 다르다).
+- 재검증 체크: (1) `/mcp`에 도구 10개가 보이는지, (2) 고아 검사가
+  있는 저장소에서 `check_entrypoint_audit`가 그 파일을
+  `orphan_candidates`로 보고하는지, (3) 인지 문구 없는 commit 토큰
+  요청이 거부되고 고아 경로를 명시한 `orphan_check_ack`로 발급되는지,
+  (4) 같은 고아 집합에서는 다음 commit 토큰이 인지 없이 발급되는지
+  확인한다.
+- 상태: 목 서버 단위 테스트 44개와 stdio 스모크(도구 10개, 감사
+  고아 1건 검출, 인지 전 거부→인지 후 발급→인지 기억)까지만
+  검증됐다. 사용자 PC 실클라이언트 재검증은 NOT_VERIFIED이며, 이전
+  SHA의 PASS를 승계하지 않는다.
