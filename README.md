@@ -1,4 +1,4 @@
-# ai-gateway (M2)
+# ai-gateway (M3)
 
 AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9절
 (`ai-orchestration-design.md`, 저장소 밖 로컬 목표 폴더에 있음).
@@ -16,6 +16,19 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
   발급. action: `file_write` / `commit` / `issue_comment` / `issue_close` /
   `policy_change`. commit 요청은 아래 사전 검사 5종을 거친다
 - `token_consume(session_id, token, action, paths, base_sha)` — 쓰기 시점 검증 후 소진
+- `github_commit(session_id, token, owner, repo, branch, message, files, deleted_paths, base_sha, idempotency_key?)`
+  — commit 토큰 소진 + 실행 페이로드에 대한 강한 사전 검사 재실행 + 원격 브랜치
+  HEAD가 base_sha와 같은지 확인한 뒤에야 GitHub Git Data API로
+  blob/tree/commit을 만들고 ref를 옮긴다. 삭제 커밋은 사용자 승인을 받아
+  발급된 토큰으로만 실행된다
+- `github_issue_comment(session_id, token, owner, repo, issue_number, body, base_sha, idempotency_key?)`
+  — issue_comment 토큰 소진 후 코멘트 게시
+- `github_issue_close(session_id, token, owner, repo, issue_number, evidence, evidence_sha, base_sha, idempotency_key?)`
+  — issue_close 토큰(발급에 사용자 승인 필요) + base SHA에 묶인 증거
+  (`evidence_sha == base_sha`)가 있어야 실행된다. 증거 없는 종결은 거부되며,
+  증거는 종결 전에 코멘트로 남는다
+- `session_close(session_id, summary, evidence_refs, evidence_sha)` — 증거를
+  base SHA에 묶어 DB에 저장하고 세션을 닫는다. 닫힌 세션은 토큰을 받을 수 없다
 
 승인과 규칙 변경은 MCP 도구가 아니다. 아래 로컬 CLI로만 가능하다.
 
@@ -74,24 +87,61 @@ DB 경로는 `--db <path>` 또는 환경변수 `AI_GATEWAY_DB`, 기본값은 작
 - 모든 상태 전이는 하나의 락 아래에서 일어나므로 병렬 MCP 요청이 검사를
   우회할 수 없다
 
-검증: `cargo build` 경고 0, `cargo test` 17개 통과(M1 거부 케이스 + 별무리 사례
-픽스처 5종 차단 + 정상 커밋 통과 + CLI 승인 흐름 + 규칙 변경 권한 분리 +
-감사 실패 fail-closed), stdio JSON-RPC 스모크에서 정상 커밋 발급 → 금지 용어 거부 →
-삭제 승인 전 거부 → CLI 승인 → 발급과 감사 로그 7행을 확인.
-Muse/Muse 실클라이언트 연결은 아직 미검증(NOT_VERIFIED).
+검증: `cargo build` 경고 0, `cargo test` 25개 통과(M1/M2 케이스 + 목 GitHub
+서버 기반 M3 커밋/코멘트/종결 성공, 증거 없는 종결 거부, 토큰 없음 거부,
+원격 HEAD 불일치 거부, 승인 없는 종결 거부, 멱등 재실행, API 실패 시 토큰 소진),
+stdio JSON-RPC 스모크에서 선언 → 확인 → 토큰 → 목 서버 대행 커밋 → 승인 →
+증거 없는 종결 거부 → 증거 있는 종결 → 세션 종료와 감사 로그 12행을 확인.
+Muse/Muse 실클라이언트 연결과 실제 별무리 작업 1건의 게이트 경유는
+아직 미검증(NOT_VERIFIED)이다. 실제 대행은 아래 자격증명 설정 후에만 가능하다.
+
+## GitHub 자격증명 (M3, 사용자 설정)
+
+쓰기 대행은 게이트 프로세스만 보유한 GitHub 토큰으로 실행된다. 토큰은
+환경변수 `AI_GATEWAY_GITHUB_TOKEN`으로만 읽는다. MCP 도구 인자로 받거나
+채팅으로 보내는 경로는 없으며, 토큰 값은 응답·감사 로그에 남지 않는다.
+토큰이 없으면 쓰기 도구는 `github_token_missing`으로 거부하고 게이트 토큰도
+소진하지 않는다(fail-closed).
+
+사용자 PC에서 설정하는 방법:
+
+1. GitHub에서 대상 저장소에 쓰기 권한이 있는 토큰을 만든다
+   (fine-grained PAT 권장: 해당 저장소만, Contents/Issues 쓰기).
+2. 게이트를 실행하는 환경에만 환경변수로 넣는다. 예(PowerShell):
+   `$env:AI_GATEWAY_GITHUB_TOKEN = "<토큰>"` 후 같은 세션에서 게이트 실행.
+   MCP 클라이언트 설정에 넣을 때도 그 설정 파일은 로컬에만 두고 공유하지 않는다.
+3. 토큰을 채팅·이슈·커밋에 붙여넣지 않는다. 노출되면 즉시 폐기·재발급한다.
+
+API 베이스는 `AI_GATEWAY_GITHUB_API_BASE`로 바꿀 수 있다(기본
+`https://api.github.com`). 테스트의 목 서버 연결에 쓴다.
+
+실행 순서와 실패 규칙:
+
+- 자격증명 없음, 사전 검사 실패, 원격 HEAD 불일치, 증거 없음처럼 쓰기 전에
+  판정 가능한 거부는 토큰을 소진하지 않는다.
+- 토큰을 소진한 뒤 API 호출이 실패하면 토큰은 소진된 채로 남는다(결과가
+  모호할 수 있으므로). 재시도에는 새 토큰이 필요하다.
+- `idempotency_key`를 주면 완료된 실행은 재실행 없이 저장된 결과를
+  돌려준다. 같은 키에 다른 페이로드는 거부된다. 실패한 실행은 새 토큰으로
+  같은 키 재시도가 가능하고, 이미 게시된 증거 코멘트는 다시 게시하지 않는다.
+- 모든 대행 시도(성공/거부/실패/재실행)는 감사 로그에 남는다. 본문·파일
+  내용은 해시만 기록한다.
 
 ## 실행
 
 ```
 cargo run
 # 감사 DB 경로 지정: AI_GATEWAY_DB=/path/to/audit.db cargo run
+# GitHub 대행 활성화: AI_GATEWAY_GITHUB_TOKEN 환경변수를 게이트 프로세스에 설정
 ```
 
 stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. MCP 클라이언트 설정에
 이 바이너리를 stdio 서버로 등록해 붙인다.
 
-## 다음 (M3)
+## 다음 (M4)
 
-- GitHub 쓰기 대행: 커밋 푸시·이슈 코멘트·종결을 게이트 경유로만 실행
+- 실제 별무리 작업 1건을 게이트 경유로 완료해 수용 기준 검증
+  (사용자 PC에 토큰 설정 후)
+- 2주 실사용 측정: 거부 횟수·사유 분포, 우회 시도, 불편 지점 보고
 - 정책 전제 대조의 실제 저장소 스캔 연동, 지침 조각 해시 묶기
 - 실클라이언트(Muse/Muse) 연결 검증

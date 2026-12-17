@@ -1,8 +1,8 @@
 [package]
 name = "ai-gateway"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "AI orchestration gateway: MCP passage between user, AI, and GitHub (M2 pre-checks + approval CLI)"
+description = "AI orchestration gateway: MCP passage between user, AI, and GitHub (M3 GitHub write proxy)"
 
 [dependencies]
 rmcp = { version = "3", features = ["server", "transport-io"] }
@@ -13,3 +13,4 @@ anyhow = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 sha2 = "0.10"
 getrandom = "0.3"
+ureq = { version = "2", features = ["json"] }

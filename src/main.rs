@@ -1,21 +1,33 @@
-//! AI orchestration gateway — M2: pre-commit checks + user approval CLI.
+//! AI orchestration gateway — M3: GitHub write proxy.
 //!
 //! Design: ai-orchestration-design.md sections 7 and 9.
 //! M0 gave session declaration + instruction confirmation. M1 added
-//! per-action single-use write tokens and a SQLite audit log. M2 adds:
-//! - Five mechanical pre-checks on `commit` token requests (design 9.4):
-//!   forbidden terms (rules table), deletion/move detection, evidence
-//!   inheritance phrases, policy-premise path comparison, and
-//!   consecutive-CI-failure acknowledgement.
-//! - A user-only approval channel: approval-required requests create a
-//!   pending approval in the database and are refused with its id; only
-//!   the local CLI (`ai-gateway approve <id>`) can approve it. The MCP
-//!   tool surface exposes no approve/rule-edit tool, so the AI cannot
-//!   approve itself or weaken the rules.
-//! - `ai-gateway rule-edit` CLI: forbidden-term rules change only here,
-//!   and every change lands in the audit log.
-//! - Audit-log write failure is fail-closed: if a verdict cannot be
-//!   recorded, the request is refused and no state changes.
+//! per-action single-use write tokens and a SQLite audit log. M2 added
+//! five mechanical pre-checks on `commit` token requests (design 9.4)
+//! and a user-only approval CLI (`ai-gateway approve <id>`, plus
+//! `rule-edit`); the MCP surface exposes no approve/rule-edit tool, so
+//! the AI cannot approve itself or weaken the rules. Audit-log write
+//! failure is fail-closed.
+//!
+//! M3 adds the write proxy itself (design 9.2, 9.5):
+//! - `github_commit`, `github_issue_comment`, `github_issue_close`,
+//!   and `session_close`. Each consumes its per-action token and only
+//!   then calls the GitHub REST API; issue closure additionally
+//!   requires evidence bound to the base SHA.
+//! - Credential separation: the GitHub token is read only from the
+//!   `AI_GATEWAY_GITHUB_TOKEN` environment variable by this process.
+//!   It is never accepted over MCP, never returned, and never written
+//!   to the audit log. Without it the write tools refuse fail-closed
+//!   (and do not burn the gateway token).
+//! - `AI_GATEWAY_GITHUB_API_BASE` overrides the API base URL (default
+//!   https://api.github.com), which is how tests attach a mock server.
+//! - Ordering: every refusal that can be decided before the write
+//!   (missing credential, pre-checks, remote HEAD mismatch, missing
+//!   evidence) happens before the token is burned. Once the token is
+//!   burned and the API call starts, an API failure leaves the token
+//!   burned — the outcome may be ambiguous, so retrying needs a fresh
+//!   token. A client idempotency key makes a completed execution
+//!   replayable without re-executing.
 //!
 //! Live sessions/tokens are in-memory: a gateway restart invalidates them
 //! (fail-closed). The database is the durable audit/approval/rules record.
@@ -86,6 +98,7 @@ struct Session {
     forbidden: Vec<String>,
     base_sha: String,
     confirmed: bool,
+    closed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -97,9 +110,37 @@ struct TokenRecord {
     base_sha: String,
     expires_at: i64,
     used: bool,
+    /// True when issuance consumed a user CLI approval. Deletion
+    /// commits and issue closure check this again at execution time.
+    approved: bool,
+}
+
+/// GitHub credential + endpoint, held only by the gateway process
+/// (design 9.5 layer 1). The token comes from the environment, never
+/// from an MCP call, and is never logged or returned.
+#[derive(Debug, Clone)]
+struct GithubConfig {
+    token: Option<String>,
+    api_base: String,
+}
+
+impl GithubConfig {
+    fn from_env() -> Self {
+        let token = std::env::var("AI_GATEWAY_GITHUB_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let api_base = std::env::var("AI_GATEWAY_GITHUB_API_BASE")
+            .ok()
+            .map(|b| b.trim().trim_end_matches('/').to_string())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "https://api.github.com".to_string());
+        Self { token, api_base }
+    }
 }
 
 struct Inner {
+    github: GithubConfig,
     sessions: HashMap<String, Session>,
     /// Keyed by SHA-256 hex of the token plaintext.
     tokens: HashMap<String, TokenRecord>,
@@ -200,6 +241,103 @@ struct TokenConsumeParams {
     paths: Vec<String>,
     /// Current base SHA; must still match the token's base_sha.
     base_sha: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct FileChange {
+    /// Repo-relative path to create or replace.
+    path: String,
+    /// Full new UTF-8 content of the file.
+    content: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+struct GithubCommitParams {
+    /// Confirmed session id.
+    session_id: String,
+    /// Single-use commit token from token_request.
+    token: String,
+    /// Repository owner.
+    owner: String,
+    /// Repository name.
+    repo: String,
+    /// Branch to commit to.
+    branch: String,
+    /// Commit message; re-scanned by the hard pre-checks at execution.
+    message: String,
+    /// Files to create or replace. Paths must be inside the token scope.
+    files: Vec<FileChange>,
+    /// Paths to delete in this commit. Non-empty requires a token that
+    /// was issued with user approval.
+    #[serde(default)]
+    deleted_paths: Vec<String>,
+    /// Base SHA; must match the token and the remote branch HEAD.
+    base_sha: String,
+    /// Optional client idempotency key: a completed execution with the
+    /// same key and payload replays its result instead of re-executing.
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+struct GithubIssueCommentParams {
+    /// Confirmed session id.
+    session_id: String,
+    /// Single-use issue_comment token from token_request.
+    token: String,
+    /// Repository owner.
+    owner: String,
+    /// Repository name.
+    repo: String,
+    /// Issue number.
+    issue_number: i64,
+    /// Comment body (recorded in the audit log only as a hash).
+    body: String,
+    /// Base SHA the token was issued against.
+    base_sha: String,
+    /// Optional client idempotency key (see github_commit).
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+struct GithubIssueCloseParams {
+    /// Confirmed session id.
+    session_id: String,
+    /// Single-use issue_close token (issuance required user approval).
+    token: String,
+    /// Repository owner.
+    owner: String,
+    /// Repository name.
+    repo: String,
+    /// Issue number.
+    issue_number: i64,
+    /// Evidence for closing (test/CI result, verification summary).
+    /// Required: closing without evidence is refused.
+    #[serde(default)]
+    evidence: Option<String>,
+    /// SHA the evidence belongs to; must equal base_sha.
+    #[serde(default)]
+    evidence_sha: Option<String>,
+    /// Base SHA the token was issued against.
+    base_sha: String,
+    /// Optional client idempotency key (see github_commit).
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+struct SessionCloseParams {
+    /// Confirmed session id.
+    session_id: String,
+    /// What was done in this session.
+    summary: String,
+    /// Evidence references (commit SHAs, CI runs, file paths).
+    #[serde(default)]
+    evidence_refs: Vec<String>,
+    /// SHA the evidence belongs to; must equal the session base_sha.
+    #[serde(default)]
+    evidence_sha: Option<String>,
 }
 
 fn now_unix() -> i64 {
@@ -472,7 +610,14 @@ fn open_db(db_path: &str) -> anyhow::Result<Connection> {
             id TEXT PRIMARY KEY, session_id TEXT, action TEXT,
             request_hash TEXT, detail_json TEXT, status TEXT,
             created_at INTEGER, approved_at INTEGER, expires_at INTEGER,
-            used_at INTEGER);",
+            used_at INTEGER);
+         CREATE TABLE IF NOT EXISTS evidence (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, sha TEXT,
+            kind TEXT, ref TEXT, created_at INTEGER);
+         CREATE TABLE IF NOT EXISTS github_executions (
+            idempotency_key TEXT PRIMARY KEY, session_id TEXT, action TEXT,
+            payload_hash TEXT, status TEXT, result_json TEXT,
+            created_at INTEGER, updated_at INTEGER);",
     )?;
     for term in DEFAULT_FORBIDDEN_TERMS {
         db.execute(
@@ -486,9 +631,14 @@ fn open_db(db_path: &str) -> anyhow::Result<Connection> {
 
 impl Gateway {
     fn open(db_path: &str) -> anyhow::Result<Self> {
+        Self::open_with_config(db_path, GithubConfig::from_env())
+    }
+
+    fn open_with_config(db_path: &str, github: GithubConfig) -> anyhow::Result<Self> {
         let db = open_db(db_path)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
+                github,
                 sessions: HashMap::new(),
                 tokens: HashMap::new(),
                 db,
@@ -522,9 +672,16 @@ impl Gateway {
         serde_json::json!({
             "gateway": "ai-gateway",
             "version": env!("CARGO_PKG_VERSION"),
-            "milestone": "M2",
+            "milestone": "M3",
             "tools": ["gateway_status", "session_declare", "instruction_confirm",
-                      "token_request", "token_consume"],
+                      "token_request", "token_consume",
+                      "github_commit", "github_issue_comment", "github_issue_close",
+                      "session_close"],
+            "github_write_proxy": {
+                "credential_configured": inner.github.token.is_some(),
+                "credential_source": "AI_GATEWAY_GITHUB_TOKEN environment variable (gateway process only)",
+                "api_base": inner.github.api_base,
+            },
             "prechecks": ["forbidden_term", "deletion_or_move", "evidence_inheritance",
                           "policy_premise", "ci_consecutive_failure"],
             "approval_required_actions": APPROVAL_REQUIRED_ACTIONS,
@@ -567,6 +724,7 @@ impl Gateway {
             forbidden,
             base_sha: p.base_sha,
             confirmed: false,
+            closed: false,
         };
         if inner.db.execute(
             "INSERT INTO sessions (id, goal, scope_paths, forbidden, base_sha, state, created_at)
@@ -613,6 +771,18 @@ impl Gateway {
                 "reason": "unknown session_id; declare a session first",
             });
         };
+        if session.closed {
+            if inner.audit(
+                now, Some(&p.session_id), "instruction_confirm", None, "REJECTED",
+                "session is closed; declare a new session", None, &serde_json::json!({}),
+            ).is_err() {
+                return Inner::audit_unavailable();
+            }
+            return serde_json::json!({
+                "verdict": "REJECTED", "code": "session_closed",
+                "reason": "session is closed; declare a new session",
+            });
+        }
         // The two rules whose violation caused the most 별무리 incidents
         // (unapproved removal, evidence inheritance) must be restated.
         let mentions_approval = p.restated_constraints.contains("승인");
@@ -675,6 +845,12 @@ impl Gateway {
             return inner.reject_token_request(
                 now, &p, "session_not_confirmed",
                 "session is declared but instructions are not confirmed; call instruction_confirm first",
+            );
+        }
+        if session.closed {
+            return inner.reject_token_request(
+                now, &p, "session_closed",
+                "session is closed; declare a new session",
             );
         }
         if p.base_sha != session.base_sha {
@@ -924,6 +1100,7 @@ impl Gateway {
             base_sha: p.base_sha.clone(),
             expires_at,
             used: false,
+            approved: approved_id.is_some(),
         };
         if inner
             .db
@@ -1064,6 +1241,1019 @@ impl Gateway {
     }
 }
 
+// ---------------------------------------------------------------------
+// M3 GitHub write proxy (design 9.2, 9.5). The gateway process holds
+// the only GitHub credential, read from the environment. Every write
+// consumes its per-action token first; refusals decidable before the
+// write do not burn the token, API failures after the burn leave it
+// burned (ambiguous outcome => fresh token to retry).
+// ---------------------------------------------------------------------
+
+fn valid_repo_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !s.starts_with('.')
+}
+
+fn valid_branch(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && !s.contains("..")
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+struct GithubError {
+    status: Option<u16>,
+    message: String,
+}
+
+struct GithubClient {
+    token: String,
+    api_base: String,
+    agent: ureq::Agent,
+}
+
+impl GithubClient {
+    fn new(config: &GithubConfig) -> Option<Self> {
+        config.token.as_ref().map(|token| Self {
+            token: token.clone(),
+            api_base: config.api_base.clone(),
+            agent: ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(15))
+                .build(),
+        })
+    }
+
+    /// One REST call. Errors carry only the HTTP status / transport
+    /// kind — never the credential, never a response body dump.
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, GithubError> {
+        let url = format!("{}{}", self.api_base, path);
+        let req = self
+            .agent
+            .request(method, &url)
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .set("User-Agent", "ai-gateway");
+        let result = match body {
+            Some(b) => req.send_json(b),
+            None => req.call(),
+        };
+        match result {
+            Ok(resp) => Ok(resp.into_json().unwrap_or(serde_json::Value::Null)),
+            Err(ureq::Error::Status(code, _resp)) => Err(GithubError {
+                status: Some(code),
+                message: format!("GitHub API returned HTTP {code}"),
+            }),
+            Err(ureq::Error::Transport(t)) => Err(GithubError {
+                status: None,
+                message: format!("GitHub API transport error: {}", t.kind()),
+            }),
+        }
+    }
+}
+
+type PeekError = (String, String, Option<String>);
+
+impl Inner {
+    fn github_reject(
+        &self,
+        now: i64,
+        event: &str,
+        session_id: &str,
+        action: &str,
+        code: &str,
+        reason: &str,
+        token_id: Option<&str>,
+        detail: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut d = detail;
+        if let Some(o) = d.as_object_mut() {
+            o.insert("code".into(), serde_json::json!(code));
+        }
+        match self.audit(now, Some(session_id), event, Some(action), "REJECTED", reason, token_id, &d) {
+            Ok(()) => serde_json::json!({
+                "verdict": "REJECTED", "code": code, "reason": reason, "token_burned": false,
+            }),
+            Err(_) => Self::audit_unavailable(),
+        }
+    }
+
+    /// Validate a token without burning it. `paths` None skips the
+    /// path-scope check (issue actions carry no file paths).
+    fn peek_token(
+        &self,
+        session_id: &str,
+        token_plain: &str,
+        action: &str,
+        paths: Option<&[String]>,
+        base_sha: &str,
+        now: i64,
+    ) -> Result<TokenRecord, PeekError> {
+        let err = |code: &str, reason: &str, id: Option<String>| {
+            Err((code.to_string(), reason.to_string(), id))
+        };
+        let token_hash = sha256_hex(token_plain.as_bytes());
+        let Some(record) = self.tokens.get(&token_hash) else {
+            return err("unknown_token", "token was not issued by this gateway", None);
+        };
+        let id = Some(record.id.clone());
+        if record.session_id != session_id {
+            return err("session_mismatch", "token belongs to a different session", id);
+        }
+        if record.action != action {
+            return err("action_mismatch", "token was issued for a different action", id);
+        }
+        if record.used {
+            return err("token_reused", "token has already been consumed", id);
+        }
+        if now > record.expires_at {
+            return err("token_expired", "token has expired; request a new one", id);
+        }
+        if base_sha != record.base_sha {
+            return err(
+                "base_sha_mismatch",
+                "base SHA changed since issuance; re-declare the session",
+                id,
+            );
+        }
+        if let Some(paths) = paths {
+            for path in paths {
+                if !record.paths.iter().any(|t| path_within(path, t)) {
+                    return err(
+                        "out_of_scope",
+                        "path is outside the paths this token was issued for",
+                        id,
+                    );
+                }
+            }
+        }
+        Ok(record.clone())
+    }
+
+    fn session_gate(
+        &self,
+        now: i64,
+        event: &str,
+        session_id: &str,
+        action: &str,
+    ) -> Result<Session, serde_json::Value> {
+        let Some(session) = self.sessions.get(session_id).cloned() else {
+            return Err(self.github_reject(
+                now, event, session_id, action, "unknown_session",
+                "unknown session_id; declare and confirm a session first", None,
+                serde_json::json!({}),
+            ));
+        };
+        if !session.confirmed {
+            return Err(self.github_reject(
+                now, event, session_id, action, "session_not_confirmed",
+                "session instructions are not confirmed", None, serde_json::json!({}),
+            ));
+        }
+        if session.closed {
+            return Err(self.github_reject(
+                now, event, session_id, action, "session_closed",
+                "session is closed; declare a new session", None, serde_json::json!({}),
+            ));
+        }
+        Ok(session)
+    }
+
+    /// Idempotency lookup. Ok(Some(result)) = replay a completed
+    /// execution; Ok(None) = proceed (no key, or a failed attempt that
+    /// may be retried with a fresh token); Err = refusal response.
+    /// The partial result of a failed attempt is returned via `partial`.
+    fn idempotency_check(
+        &self,
+        now: i64,
+        event: &str,
+        session_id: &str,
+        action: &str,
+        key: Option<&str>,
+        payload_hash: &str,
+        partial: &mut serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, serde_json::Value> {
+        let Some(key) = key else { return Ok(None) };
+        let row: Result<Option<(String, String, String, String, String)>, _> = self
+            .db
+            .query_row(
+                "SELECT session_id, action, payload_hash, status, result_json
+                 FROM github_executions WHERE idempotency_key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            });
+        let row = match row {
+            Ok(r) => r,
+            Err(_) => return Err(Self::audit_unavailable()),
+        };
+        let Some((sess, act, hash, status, result_json)) = row else {
+            return Ok(None);
+        };
+        if sess != session_id || act != action || hash != payload_hash {
+            return Err(self.github_reject(
+                now, event, session_id, action, "idempotency_conflict",
+                "idempotency_key was already used for a different payload", None,
+                serde_json::json!({"idempotency_key": key}),
+            ));
+        }
+        match status.as_str() {
+            "completed" => {
+                let mut result: serde_json::Value =
+                    serde_json::from_str(&result_json).unwrap_or(serde_json::Value::Null);
+                if self
+                    .audit(
+                        now, Some(session_id), event, Some(action), "REPLAYED",
+                        "idempotent replay of a completed execution", None,
+                        &serde_json::json!({"idempotency_key": key, "payload_hash": payload_hash}),
+                    )
+                    .is_err()
+                {
+                    return Err(Self::audit_unavailable());
+                }
+                if let Some(o) = result.as_object_mut() {
+                    o.insert("idempotent_replay".into(), serde_json::json!(true));
+                }
+                Ok(Some(result))
+            }
+            "in_progress" => Err(self.github_reject(
+                now, event, session_id, action, "duplicate_in_progress",
+                "an execution with this idempotency_key is already in progress", None,
+                serde_json::json!({"idempotency_key": key}),
+            )),
+            _ => {
+                // failed: retry is allowed with a fresh token; keep the
+                // partial result so completed sub-steps are not repeated.
+                *partial =
+                    serde_json::from_str(&result_json).unwrap_or(serde_json::json!({}));
+                Ok(None)
+            }
+        }
+    }
+
+    fn execution_store(
+        &self,
+        key: &str,
+        session_id: &str,
+        action: &str,
+        payload_hash: &str,
+        status: &str,
+        result: &serde_json::Value,
+        now: i64,
+    ) {
+        let _ = self.db.execute(
+            "INSERT INTO github_executions
+               (idempotency_key, session_id, action, payload_hash, status, result_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(idempotency_key) DO UPDATE SET
+               status = ?5, result_json = ?6, updated_at = ?7",
+            params![key, session_id, action, payload_hash, status, result.to_string(), now],
+        );
+    }
+
+    /// Burn the token (audit first, fail-closed). After this point an
+    /// API failure leaves the token burned.
+    fn burn_token(
+        &mut self,
+        now: i64,
+        record: &TokenRecord,
+        paths: &[String],
+    ) -> Result<(), serde_json::Value> {
+        if self
+            .audit(
+                now, Some(&record.session_id), "token_consume", Some(&record.action),
+                "CONSUMED", "consumed by GitHub write proxy", Some(&record.id),
+                &serde_json::json!({"paths": paths, "base_sha": record.base_sha}),
+            )
+            .is_err()
+        {
+            return Err(Self::audit_unavailable());
+        }
+        let token_hash = self
+            .tokens
+            .iter()
+            .find(|(_, t)| t.id == record.id)
+            .map(|(h, _)| h.clone());
+        if let Some(h) = token_hash {
+            if let Some(t) = self.tokens.get_mut(&h) {
+                t.used = true;
+            }
+        }
+        let _ = self.db.execute(
+            "UPDATE tokens SET used_at = ?1 WHERE id = ?2",
+            params![now, record.id],
+        );
+        Ok(())
+    }
+
+    /// Record a finished proxy execution. The API write already
+    /// happened (or failed), so an audit failure here is reported in
+    /// the result instead of pretending the write did not occur.
+    fn github_finish(
+        &self,
+        now: i64,
+        event: &str,
+        session_id: &str,
+        action: &str,
+        token_id: &str,
+        key: &str,
+        payload_hash: &str,
+        ok: bool,
+        mut result: serde_json::Value,
+        detail: serde_json::Value,
+    ) -> serde_json::Value {
+        let verdict = if ok { "EXECUTED" } else { "FAILED" };
+        let audit_ok = self
+            .audit(
+                now, Some(session_id), event, Some(action), verdict,
+                if ok { "" } else { "GitHub API call failed after token burn" },
+                Some(token_id), &detail,
+            )
+            .is_ok();
+        if let Some(o) = result.as_object_mut() {
+            o.insert("audit_recorded".into(), serde_json::json!(audit_ok));
+            o.insert("token_burned".into(), serde_json::json!(true));
+        }
+        self.execution_store(
+            key, session_id, action, payload_hash,
+            if ok { "completed" } else { "failed" }, &result, now,
+        );
+        result
+    }
+}
+
+impl Gateway {
+    fn exec_github_commit(&self, p: GithubCommitParams, now: i64) -> serde_json::Value {
+        let event = "github_commit";
+        let mut inner = self.inner.lock().unwrap();
+        if !valid_repo_part(&p.owner) || !valid_repo_part(&p.repo) || !valid_branch(&p.branch) {
+            return inner.github_reject(
+                now, event, &p.session_id, "commit", "invalid_target",
+                "owner/repo/branch contain invalid characters", None, serde_json::json!({}),
+            );
+        }
+        if let Err(v) = inner.session_gate(now, event, &p.session_id, "commit") {
+            return v;
+        }
+        // Normalize and validate paths before anything else.
+        let mut files: Vec<(String, String)> = Vec::new();
+        for f in &p.files {
+            let Some(path) = normalize_path(&f.path) else {
+                return inner.github_reject(
+                    now, event, &p.session_id, "commit", "invalid_path",
+                    "file paths must be repo-relative without .. or absolute prefixes",
+                    None, serde_json::json!({"path": f.path}),
+                );
+            };
+            files.push((path, f.content.clone()));
+        }
+        let mut deleted: Vec<String> = Vec::new();
+        for raw in &p.deleted_paths {
+            let Some(path) = normalize_path(raw) else {
+                return inner.github_reject(
+                    now, event, &p.session_id, "commit", "invalid_path",
+                    "deleted_paths must be repo-relative without .. or absolute prefixes",
+                    None, serde_json::json!({"path": raw}),
+                );
+            };
+            deleted.push(path);
+        }
+        if files.is_empty() && deleted.is_empty() {
+            return inner.github_reject(
+                now, event, &p.session_id, "commit", "empty_commit",
+                "files and deleted_paths are both empty", None, serde_json::json!({}),
+            );
+        }
+        if p.message.trim().is_empty() {
+            return inner.github_reject(
+                now, event, &p.session_id, "commit", "message_required",
+                "commit message is required", None, serde_json::json!({}),
+            );
+        }
+        let payload_hash = sha256_hex(
+            serde_json::json!({
+                "owner": p.owner, "repo": p.repo, "branch": p.branch,
+                "message": p.message, "base_sha": p.base_sha,
+                "files": files.iter().map(|(path, content)| {
+                    serde_json::json!({"path": path, "content_hash": sha256_hex(content.as_bytes())})
+                }).collect::<Vec<_>>(),
+                "deleted_paths": deleted,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let key = p
+            .idempotency_key
+            .clone()
+            .unwrap_or_else(|| format!("auto-{}-{now}", &payload_hash[..16]));
+        let mut partial = serde_json::json!({});
+        match inner.idempotency_check(
+            now, event, &p.session_id, "commit",
+            p.idempotency_key.as_deref(), &payload_hash, &mut partial,
+        ) {
+            Ok(Some(replay)) => return replay,
+            Ok(None) => {}
+            Err(v) => return v,
+        }
+        let all_paths: Vec<String> = files
+            .iter()
+            .map(|(path, _)| path.clone())
+            .chain(deleted.iter().cloned())
+            .collect();
+        let record = match inner.peek_token(
+            &p.session_id, &p.token, "commit", Some(&all_paths), &p.base_sha, now,
+        ) {
+            Ok(r) => r,
+            Err((code, reason, tid)) => {
+                return inner.github_reject(
+                    now, event, &p.session_id, "commit", &code, &reason,
+                    tid.as_deref(),
+                    serde_json::json!({"owner": p.owner, "repo": p.repo, "paths": all_paths}),
+                );
+            }
+        };
+        // Hard pre-checks re-run on the execution payload: the message
+        // actually being committed is what gets scanned.
+        let scan = format!("{}\n{}", p.message, all_paths.join("\n"));
+        let terms: Result<Vec<String>, _> = (|| {
+            let mut stmt = inner.db.prepare(
+                "SELECT pattern FROM rules WHERE kind = 'forbidden_term' AND enabled = 1",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })();
+        let terms = match terms {
+            Ok(t) => t,
+            Err(_) => return Inner::audit_unavailable(),
+        };
+        let scan_lower = scan.to_lowercase();
+        for term in &terms {
+            if scan_lower.contains(&term.to_lowercase()) {
+                return inner.github_reject(
+                    now, event, &p.session_id, "commit", "forbidden_term",
+                    "commit text contains a forbidden term (retired name or banned wording)",
+                    Some(&record.id),
+                    serde_json::json!({"check": "forbidden_term", "term": term}),
+                );
+            }
+        }
+        if let Some(evidence) = evidence_inheritance(&scan, &p.base_sha) {
+            return inner.github_reject(
+                now, event, &p.session_id, "commit", "evidence_inheritance",
+                "PASS/verification evidence from a previous commit or another SHA \
+                 cannot be cited as current; evidence is bound to its SHA",
+                Some(&record.id),
+                serde_json::json!({"check": "evidence_inheritance", "evidence": evidence}),
+            );
+        }
+        if !deleted.is_empty() && !record.approved {
+            return inner.github_reject(
+                now, event, &p.session_id, "commit", "approval_required",
+                "deletion commit requires a token issued with user approval",
+                Some(&record.id),
+                serde_json::json!({"check": "deletion_or_move", "deleted_paths": deleted}),
+            );
+        }
+        let Some(client) = GithubClient::new(&inner.github) else {
+            return inner.github_reject(
+                now, event, &p.session_id, "commit", "github_token_missing",
+                "gateway has no GitHub credential; set AI_GATEWAY_GITHUB_TOKEN in the \
+                 gateway process environment (never send it over MCP or chat)",
+                Some(&record.id), serde_json::json!({}),
+            );
+        };
+        // Pre-burn remote checks: HEAD must still be the declared base.
+        let repo_path = format!("/repos/{}/{}", p.owner, p.repo);
+        let head = client.call("GET", &format!("{repo_path}/git/ref/heads/{}", p.branch), None);
+        let head_sha = match head {
+            Ok(v) => v["object"]["sha"].as_str().unwrap_or("").to_string(),
+            Err(e) => {
+                return inner.github_reject(
+                    now, event, &p.session_id, "commit", "github_api_error",
+                    &format!("could not read remote branch HEAD: {}", e.message),
+                    Some(&record.id),
+                    serde_json::json!({"http_status": e.status}),
+                );
+            }
+        };
+        if head_sha != p.base_sha {
+            return inner.github_reject(
+                now, event, &p.session_id, "commit", "base_sha_mismatch_remote",
+                "remote branch HEAD differs from the declared base_sha; re-declare the session",
+                Some(&record.id),
+                serde_json::json!({"remote_head": head_sha, "base_sha": p.base_sha}),
+            );
+        }
+        let base_tree = match client.call("GET", &format!("{repo_path}/git/commits/{}", p.base_sha), None) {
+            Ok(v) => v["tree"]["sha"].as_str().unwrap_or("").to_string(),
+            Err(e) => {
+                return inner.github_reject(
+                    now, event, &p.session_id, "commit", "github_api_error",
+                    &format!("could not read base commit: {}", e.message),
+                    Some(&record.id),
+                    serde_json::json!({"http_status": e.status}),
+                );
+            }
+        };
+        // Point of no return: burn, then write.
+        if let Err(v) = inner.burn_token(now, &record, &all_paths) {
+            return v;
+        }
+        inner.execution_store(&key, &p.session_id, "commit", &payload_hash, "in_progress", &partial, now);
+        let detail = serde_json::json!({
+            "owner": p.owner, "repo": p.repo, "branch": p.branch,
+            "paths": all_paths, "deleted_paths": deleted, "base_sha": p.base_sha,
+            "payload_hash": payload_hash, "idempotency_key": key,
+        });
+        let fail = |inner: &Inner, stage: &str, e: GithubError| {
+            let mut d = detail.clone();
+            if let Some(o) = d.as_object_mut() {
+                o.insert("stage".into(), serde_json::json!(stage));
+                o.insert("http_status".into(), serde_json::json!(e.status));
+            }
+            inner.github_finish(
+                now, event, &p.session_id, "commit", &record.id, &key, &payload_hash, false,
+                serde_json::json!({
+                    "verdict": "FAILED", "code": "github_api_error", "stage": stage,
+                    "reason": format!("{}; token is burned, request a fresh token to retry", e.message),
+                    "http_status": e.status,
+                }),
+                d,
+            )
+        };
+        let mut tree_entries: Vec<serde_json::Value> = Vec::new();
+        for (path, content) in &files {
+            match client.call(
+                "POST",
+                &format!("{repo_path}/git/blobs"),
+                Some(serde_json::json!({"content": content, "encoding": "utf-8"})),
+            ) {
+                Ok(v) => tree_entries.push(serde_json::json!({
+                    "path": path, "mode": "100644", "type": "blob",
+                    "sha": v["sha"].as_str().unwrap_or(""),
+                })),
+                Err(e) => return fail(&inner, "create_blob", e),
+            }
+        }
+        for path in &deleted {
+            tree_entries.push(serde_json::json!({
+                "path": path, "mode": "100644", "type": "blob", "sha": null,
+            }));
+        }
+        let tree_sha = match client.call(
+            "POST",
+            &format!("{repo_path}/git/trees"),
+            Some(serde_json::json!({"base_tree": base_tree, "tree": tree_entries})),
+        ) {
+            Ok(v) => v["sha"].as_str().unwrap_or("").to_string(),
+            Err(e) => return fail(&inner, "create_tree", e),
+        };
+        let new_sha = match client.call(
+            "POST",
+            &format!("{repo_path}/git/commits"),
+            Some(serde_json::json!({
+                "message": p.message, "tree": tree_sha, "parents": [p.base_sha],
+            })),
+        ) {
+            Ok(v) => v["sha"].as_str().unwrap_or("").to_string(),
+            Err(e) => return fail(&inner, "create_commit", e),
+        };
+        if let Err(e) = client.call(
+            "PATCH",
+            &format!("{repo_path}/git/refs/heads/{}", p.branch),
+            Some(serde_json::json!({"sha": new_sha, "force": false})),
+        ) {
+            return fail(&inner, "update_ref", e);
+        }
+        let mut d = detail.clone();
+        if let Some(o) = d.as_object_mut() {
+            o.insert("new_sha".into(), serde_json::json!(new_sha));
+        }
+        inner.github_finish(
+            now, event, &p.session_id, "commit", &record.id, &key, &payload_hash, true,
+            serde_json::json!({
+                "verdict": "EXECUTED", "action": "commit",
+                "owner": p.owner, "repo": p.repo, "branch": p.branch,
+                "base_sha": p.base_sha, "new_sha": new_sha,
+                "commit_url": format!("https://github.com/{}/{}/commit/{}", p.owner, p.repo, new_sha),
+                "paths": all_paths,
+            }),
+            d,
+        )
+    }
+
+    fn exec_github_issue_comment(&self, p: GithubIssueCommentParams, now: i64) -> serde_json::Value {
+        let event = "github_issue_comment";
+        let mut inner = self.inner.lock().unwrap();
+        if !valid_repo_part(&p.owner) || !valid_repo_part(&p.repo) || p.issue_number <= 0 {
+            return inner.github_reject(
+                now, event, &p.session_id, "issue_comment", "invalid_target",
+                "owner/repo/issue_number are invalid", None, serde_json::json!({}),
+            );
+        }
+        if let Err(v) = inner.session_gate(now, event, &p.session_id, "issue_comment") {
+            return v;
+        }
+        if p.body.trim().is_empty() {
+            return inner.github_reject(
+                now, event, &p.session_id, "issue_comment", "body_required",
+                "comment body is required", None, serde_json::json!({}),
+            );
+        }
+        let payload_hash = sha256_hex(
+            serde_json::json!({
+                "owner": p.owner, "repo": p.repo, "issue_number": p.issue_number,
+                "body_hash": sha256_hex(p.body.as_bytes()), "base_sha": p.base_sha,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let key = p
+            .idempotency_key
+            .clone()
+            .unwrap_or_else(|| format!("auto-{}-{now}", &payload_hash[..16]));
+        let mut partial = serde_json::json!({});
+        match inner.idempotency_check(
+            now, event, &p.session_id, "issue_comment",
+            p.idempotency_key.as_deref(), &payload_hash, &mut partial,
+        ) {
+            Ok(Some(replay)) => return replay,
+            Ok(None) => {}
+            Err(v) => return v,
+        }
+        let record = match inner.peek_token(
+            &p.session_id, &p.token, "issue_comment", None, &p.base_sha, now,
+        ) {
+            Ok(r) => r,
+            Err((code, reason, tid)) => {
+                return inner.github_reject(
+                    now, event, &p.session_id, "issue_comment", &code, &reason,
+                    tid.as_deref(),
+                    serde_json::json!({"owner": p.owner, "repo": p.repo, "issue_number": p.issue_number}),
+                );
+            }
+        };
+        let Some(client) = GithubClient::new(&inner.github) else {
+            return inner.github_reject(
+                now, event, &p.session_id, "issue_comment", "github_token_missing",
+                "gateway has no GitHub credential; set AI_GATEWAY_GITHUB_TOKEN in the \
+                 gateway process environment (never send it over MCP or chat)",
+                Some(&record.id), serde_json::json!({}),
+            );
+        };
+        let issue_path = format!("/repos/{}/{}/issues/{}", p.owner, p.repo, p.issue_number);
+        if let Err(e) = client.call("GET", &issue_path, None) {
+            return inner.github_reject(
+                now, event, &p.session_id, "issue_comment", "github_api_error",
+                &format!("could not read issue: {}", e.message),
+                Some(&record.id),
+                serde_json::json!({"http_status": e.status}),
+            );
+        }
+        if let Err(v) = inner.burn_token(now, &record, &record.paths.clone()) {
+            return v;
+        }
+        inner.execution_store(&key, &p.session_id, "issue_comment", &payload_hash, "in_progress", &partial, now);
+        let detail = serde_json::json!({
+            "owner": p.owner, "repo": p.repo, "issue_number": p.issue_number,
+            "body_hash": sha256_hex(p.body.as_bytes()), "base_sha": p.base_sha,
+            "payload_hash": payload_hash, "idempotency_key": key,
+        });
+        match client.call(
+            "POST",
+            &format!("{issue_path}/comments"),
+            Some(serde_json::json!({"body": p.body})),
+        ) {
+            Ok(v) => {
+                let comment_url = v["html_url"].as_str().unwrap_or("").to_string();
+                let mut d = detail.clone();
+                if let Some(o) = d.as_object_mut() {
+                    o.insert("comment_url".into(), serde_json::json!(comment_url));
+                }
+                inner.github_finish(
+                    now, event, &p.session_id, "issue_comment", &record.id, &key,
+                    &payload_hash, true,
+                    serde_json::json!({
+                        "verdict": "EXECUTED", "action": "issue_comment",
+                        "owner": p.owner, "repo": p.repo, "issue_number": p.issue_number,
+                        "comment_url": comment_url,
+                    }),
+                    d,
+                )
+            }
+            Err(e) => {
+                let mut d = detail.clone();
+                if let Some(o) = d.as_object_mut() {
+                    o.insert("http_status".into(), serde_json::json!(e.status));
+                }
+                inner.github_finish(
+                    now, event, &p.session_id, "issue_comment", &record.id, &key,
+                    &payload_hash, false,
+                    serde_json::json!({
+                        "verdict": "FAILED", "code": "github_api_error",
+                        "reason": format!("{}; token is burned, request a fresh token to retry", e.message),
+                        "http_status": e.status,
+                    }),
+                    d,
+                )
+            }
+        }
+    }
+
+    fn exec_github_issue_close(&self, p: GithubIssueCloseParams, now: i64) -> serde_json::Value {
+        let event = "github_issue_close";
+        let mut inner = self.inner.lock().unwrap();
+        if !valid_repo_part(&p.owner) || !valid_repo_part(&p.repo) || p.issue_number <= 0 {
+            return inner.github_reject(
+                now, event, &p.session_id, "issue_close", "invalid_target",
+                "owner/repo/issue_number are invalid", None, serde_json::json!({}),
+            );
+        }
+        if let Err(v) = inner.session_gate(now, event, &p.session_id, "issue_close") {
+            return v;
+        }
+        // M3 acceptance core: no evidence bound to the base SHA, no close.
+        let evidence = p.evidence.clone().unwrap_or_default();
+        if evidence.trim().is_empty() {
+            return inner.github_reject(
+                now, event, &p.session_id, "issue_close", "evidence_required",
+                "issue closure requires evidence; closing without evidence is refused",
+                None,
+                serde_json::json!({"owner": p.owner, "repo": p.repo, "issue_number": p.issue_number}),
+            );
+        }
+        if p.evidence_sha.as_deref() != Some(p.base_sha.as_str()) {
+            return inner.github_reject(
+                now, event, &p.session_id, "issue_close", "evidence_sha_mismatch",
+                "evidence must be bound to the base SHA (evidence_sha == base_sha)",
+                None,
+                serde_json::json!({"evidence_sha": p.evidence_sha, "base_sha": p.base_sha}),
+            );
+        }
+        if let Some(inherited) = evidence_inheritance(&evidence, &p.base_sha) {
+            return inner.github_reject(
+                now, event, &p.session_id, "issue_close", "evidence_inheritance",
+                "evidence cites a PASS from a previous commit or another SHA",
+                None,
+                serde_json::json!({"evidence": inherited}),
+            );
+        }
+        let payload_hash = sha256_hex(
+            serde_json::json!({
+                "owner": p.owner, "repo": p.repo, "issue_number": p.issue_number,
+                "evidence_hash": sha256_hex(evidence.as_bytes()),
+                "evidence_sha": p.evidence_sha, "base_sha": p.base_sha,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let key = p
+            .idempotency_key
+            .clone()
+            .unwrap_or_else(|| format!("auto-{}-{now}", &payload_hash[..16]));
+        let mut partial = serde_json::json!({});
+        match inner.idempotency_check(
+            now, event, &p.session_id, "issue_close",
+            p.idempotency_key.as_deref(), &payload_hash, &mut partial,
+        ) {
+            Ok(Some(replay)) => return replay,
+            Ok(None) => {}
+            Err(v) => return v,
+        }
+        let record = match inner.peek_token(
+            &p.session_id, &p.token, "issue_close", None, &p.base_sha, now,
+        ) {
+            Ok(r) => r,
+            Err((code, reason, tid)) => {
+                return inner.github_reject(
+                    now, event, &p.session_id, "issue_close", &code, &reason,
+                    tid.as_deref(),
+                    serde_json::json!({"owner": p.owner, "repo": p.repo, "issue_number": p.issue_number}),
+                );
+            }
+        };
+        if !record.approved {
+            return inner.github_reject(
+                now, event, &p.session_id, "issue_close", "approval_required",
+                "issue closure requires a token issued with user approval",
+                Some(&record.id), serde_json::json!({}),
+            );
+        }
+        let Some(client) = GithubClient::new(&inner.github) else {
+            return inner.github_reject(
+                now, event, &p.session_id, "issue_close", "github_token_missing",
+                "gateway has no GitHub credential; set AI_GATEWAY_GITHUB_TOKEN in the \
+                 gateway process environment (never send it over MCP or chat)",
+                Some(&record.id), serde_json::json!({}),
+            );
+        };
+        let issue_path = format!("/repos/{}/{}/issues/{}", p.owner, p.repo, p.issue_number);
+        match client.call("GET", &issue_path, None) {
+            Ok(v) => {
+                if v["state"].as_str() != Some("open") {
+                    return inner.github_reject(
+                        now, event, &p.session_id, "issue_close", "issue_not_open",
+                        "issue is not open", Some(&record.id),
+                        serde_json::json!({"state": v["state"]}),
+                    );
+                }
+            }
+            Err(e) => {
+                return inner.github_reject(
+                    now, event, &p.session_id, "issue_close", "github_api_error",
+                    &format!("could not read issue: {}", e.message),
+                    Some(&record.id),
+                    serde_json::json!({"http_status": e.status}),
+                );
+            }
+        }
+        if let Err(v) = inner.burn_token(now, &record, &record.paths.clone()) {
+            return v;
+        }
+        inner.execution_store(&key, &p.session_id, "issue_close", &payload_hash, "in_progress", &partial, now);
+        let detail = serde_json::json!({
+            "owner": p.owner, "repo": p.repo, "issue_number": p.issue_number,
+            "evidence_hash": sha256_hex(evidence.as_bytes()),
+            "evidence_sha": p.evidence_sha, "base_sha": p.base_sha,
+            "payload_hash": payload_hash, "idempotency_key": key,
+        });
+        // Leave the evidence as a comment first (skipped on a retry
+        // whose partial result already recorded the comment).
+        let mut comment_url = partial["comment_url"].as_str().unwrap_or("").to_string();
+        if comment_url.is_empty() {
+            let body = format!(
+                "게이트웨이 경유 종결 증거 (base SHA `{}`):\n\n{}",
+                p.base_sha, evidence
+            );
+            match client.call(
+                "POST",
+                &format!("{issue_path}/comments"),
+                Some(serde_json::json!({"body": body})),
+            ) {
+                Ok(v) => {
+                    comment_url = v["html_url"].as_str().unwrap_or("").to_string();
+                    partial = serde_json::json!({"comment_url": comment_url});
+                    inner.execution_store(
+                        &key, &p.session_id, "issue_close", &payload_hash,
+                        "in_progress", &partial, now,
+                    );
+                }
+                Err(e) => {
+                    let mut d = detail.clone();
+                    if let Some(o) = d.as_object_mut() {
+                        o.insert("stage".into(), serde_json::json!("evidence_comment"));
+                        o.insert("http_status".into(), serde_json::json!(e.status));
+                    }
+                    return inner.github_finish(
+                        now, event, &p.session_id, "issue_close", &record.id, &key,
+                        &payload_hash, false,
+                        serde_json::json!({
+                            "verdict": "FAILED", "code": "github_api_error",
+                            "stage": "evidence_comment",
+                            "reason": format!("{}; token is burned, request a fresh token to retry", e.message),
+                            "http_status": e.status,
+                        }),
+                        d,
+                    );
+                }
+            }
+        }
+        match client.call(
+            "PATCH",
+            &issue_path,
+            Some(serde_json::json!({"state": "closed", "state_reason": "completed"})),
+        ) {
+            Ok(v) => {
+                let issue_url = v["html_url"].as_str().unwrap_or("").to_string();
+                let mut d = detail.clone();
+                if let Some(o) = d.as_object_mut() {
+                    o.insert("comment_url".into(), serde_json::json!(comment_url));
+                    o.insert("issue_url".into(), serde_json::json!(issue_url));
+                }
+                inner.github_finish(
+                    now, event, &p.session_id, "issue_close", &record.id, &key,
+                    &payload_hash, true,
+                    serde_json::json!({
+                        "verdict": "EXECUTED", "action": "issue_close",
+                        "owner": p.owner, "repo": p.repo, "issue_number": p.issue_number,
+                        "evidence_sha": p.evidence_sha,
+                        "comment_url": comment_url, "issue_url": issue_url,
+                    }),
+                    d,
+                )
+            }
+            Err(e) => {
+                let mut d = detail.clone();
+                if let Some(o) = d.as_object_mut() {
+                    o.insert("stage".into(), serde_json::json!("close_issue"));
+                    o.insert("comment_url".into(), serde_json::json!(comment_url));
+                    o.insert("http_status".into(), serde_json::json!(e.status));
+                }
+                // Keep the partial comment_url so a retry with the same
+                // idempotency key does not post the evidence twice.
+                let result = serde_json::json!({
+                    "verdict": "FAILED", "code": "github_api_error", "stage": "close_issue",
+                    "reason": format!("{}; token is burned, request a fresh token to retry", e.message),
+                    "http_status": e.status, "comment_url": comment_url,
+                });
+                inner.github_finish(
+                    now, event, &p.session_id, "issue_close", &record.id, &key,
+                    &payload_hash, false, result, d,
+                )
+            }
+        }
+    }
+
+    fn exec_session_close(&self, p: SessionCloseParams, now: i64) -> serde_json::Value {
+        let event = "session_close";
+        let mut inner = self.inner.lock().unwrap();
+        let session = match inner.session_gate(now, event, &p.session_id, "session_close") {
+            Ok(s) => s,
+            Err(v) => return v,
+        };
+        if p.summary.trim().is_empty() || p.evidence_refs.is_empty() {
+            return inner.github_reject(
+                now, event, &p.session_id, "session_close", "evidence_required",
+                "session_close requires a summary and evidence_refs bound to the base SHA",
+                None, serde_json::json!({}),
+            );
+        }
+        if p.evidence_sha.as_deref() != Some(session.base_sha.as_str()) {
+            return inner.github_reject(
+                now, event, &p.session_id, "session_close", "evidence_sha_mismatch",
+                "evidence must be bound to the session base SHA",
+                None,
+                serde_json::json!({"evidence_sha": p.evidence_sha, "base_sha": session.base_sha}),
+            );
+        }
+        let scan = format!("{}\n{}", p.summary, p.evidence_refs.join("\n"));
+        if let Some(inherited) = evidence_inheritance(&scan, &session.base_sha) {
+            return inner.github_reject(
+                now, event, &p.session_id, "session_close", "evidence_inheritance",
+                "summary/evidence cites a PASS from a previous commit or another SHA",
+                None, serde_json::json!({"evidence": inherited}),
+            );
+        }
+        for r in &p.evidence_refs {
+            if inner
+                .db
+                .execute(
+                    "INSERT INTO evidence (session_id, sha, kind, ref, created_at)
+                     VALUES (?1, ?2, 'session_close', ?3, ?4)",
+                    params![p.session_id, session.base_sha, r, now],
+                )
+                .is_err()
+            {
+                return Inner::audit_unavailable();
+            }
+        }
+        if inner
+            .audit(
+                now, Some(&p.session_id), event, Some("session_close"), "CLOSED", "", None,
+                &serde_json::json!({
+                    "summary_hash": sha256_hex(p.summary.as_bytes()),
+                    "evidence_refs": p.evidence_refs, "evidence_sha": p.evidence_sha,
+                }),
+            )
+            .is_err()
+        {
+            let _ = inner.db.execute(
+                "DELETE FROM evidence WHERE session_id = ?1 AND kind = 'session_close' AND created_at = ?2",
+                params![p.session_id, now],
+            );
+            return Inner::audit_unavailable();
+        }
+        if let Some(s) = inner.sessions.get_mut(&p.session_id) {
+            s.closed = true;
+        }
+        let _ = inner.db.execute(
+            "UPDATE sessions SET state = 'CLOSED' WHERE id = ?1",
+            params![p.session_id],
+        );
+        serde_json::json!({
+            "verdict": "CLOSED",
+            "session_id": p.session_id,
+            "base_sha": session.base_sha,
+            "evidence_refs": p.evidence_refs,
+        })
+    }
+}
+
 #[tool_router(server_handler)]
 impl Gateway {
     #[tool(description = "Gateway version, milestone, session/token counts, and audit log size. Read-only, no token needed.")]
@@ -1089,6 +2279,26 @@ impl Gateway {
     #[tool(description = "Verify and burn a token at write time. Reuse, expiry, out-of-scope paths, action/session mismatch, and base SHA changes are refused.")]
     fn token_consume(&self, Parameters(p): Parameters<TokenConsumeParams>) -> String {
         self.consume_token(p, now_unix()).to_string()
+    }
+
+    #[tool(description = "Proxy a GitHub commit through the gateway: consumes a commit token, re-runs the hard pre-checks on the execution payload, verifies the remote branch HEAD still equals base_sha, then creates blobs/tree/commit and moves the ref via the GitHub API using the gateway-held credential. Deletion commits need a token issued with user approval. Refusals before the write do not burn the token; an API failure after the burn leaves it burned. Optional idempotency_key replays a completed execution.")]
+    fn github_commit(&self, Parameters(p): Parameters<GithubCommitParams>) -> String {
+        self.exec_github_commit(p, now_unix()).to_string()
+    }
+
+    #[tool(description = "Proxy a GitHub issue comment through the gateway: consumes an issue_comment token, then posts the comment with the gateway-held credential. Optional idempotency_key replays a completed execution.")]
+    fn github_issue_comment(&self, Parameters(p): Parameters<GithubIssueCommentParams>) -> String {
+        self.exec_github_issue_comment(p, now_unix()).to_string()
+    }
+
+    #[tool(description = "Proxy a GitHub issue closure through the gateway: consumes an issue_close token (issuance required user approval), requires evidence bound to base_sha (evidence_sha == base_sha; closing without evidence is refused), posts the evidence as a comment, then closes the issue. Optional idempotency_key replays a completed execution.")]
+    fn github_issue_close(&self, Parameters(p): Parameters<GithubIssueCloseParams>) -> String {
+        self.exec_github_issue_close(p, now_unix()).to_string()
+    }
+
+    #[tool(description = "Close a confirmed session with a summary and evidence_refs bound to the session base SHA (evidence_sha must equal base_sha). Evidence is stored in the gateway database; a closed session can no longer request tokens.")]
+    fn session_close(&self, Parameters(p): Parameters<SessionCloseParams>) -> String {
+        self.exec_session_close(p, now_unix()).to_string()
     }
 }
 
@@ -1275,7 +2485,10 @@ const CLI_USAGE: &str = "usage:
   ai-gateway approvals [--db <path>]       list pending/approved approvals
   ai-gateway rule-edit list|add <pattern>|disable <id>|enable <id> [--db <path>]
 The database path defaults to $AI_GATEWAY_DB or ./ai-gateway.db.
-approve and rule-edit are user-only: they are not MCP tools.";
+approve and rule-edit are user-only: they are not MCP tools.
+GitHub write proxying reads its credential only from the
+AI_GATEWAY_GITHUB_TOKEN environment variable of this process
+(AI_GATEWAY_GITHUB_API_BASE overrides the API base URL).";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -1307,7 +2520,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // stdio transport: stdout is the JSON-RPC channel, so log to stderr only.
     let db_path = cli_db_path(&args);
-    eprintln!("ai-gateway M2 starting (stdio), audit db: {db_path}");
+    eprintln!("ai-gateway M3 starting (stdio), audit db: {db_path}");
     // Fail closed: no audit log, no gateway.
     let gateway = Gateway::open(&db_path)?;
     let service = gateway.serve(stdio()).await?;
@@ -1779,6 +2992,425 @@ mod tests {
         );
         assert_eq!(v["code"], "audit_log_unavailable", "{v}");
         assert_eq!(g.status()["sessions_declared"], 1);
+    }
+
+
+    // ---- M3: GitHub write proxy against a local mock API ----
+
+    struct MockState {
+        head: String,
+        requests: Vec<(String, String, String, String)>, // method, path, auth, body
+        fail_update_ref: bool,
+        issue_state: String,
+        blob_count: usize,
+    }
+
+    struct MockGithub {
+        base: String,
+        state: Arc<Mutex<MockState>>,
+    }
+
+    fn mock_github(head: &str) -> MockGithub {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(MockState {
+            head: head.to_string(),
+            requests: Vec::new(),
+            fail_update_ref: false,
+            issue_state: "open".to_string(),
+            blob_count: 0,
+        }));
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                            {
+                                break Some(pos + 4);
+                            }
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                let Some(header_end) = header_end else { continue };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        Err(_) => break,
+                    }
+                }
+                let body = String::from_utf8_lossy(
+                    &buf[header_end..(header_end + content_length).min(buf.len())],
+                )
+                .to_string();
+                let mut lines = headers.lines();
+                let request_line = lines.next().unwrap_or("");
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let auth = headers
+                    .lines()
+                    .find(|l| l.to_lowercase().starts_with("authorization:"))
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_default();
+                let (status, payload) = {
+                    let mut st = shared.lock().unwrap();
+                    st.requests
+                        .push((method.clone(), path.clone(), auth, body.clone()));
+                    if method == "GET" && path.contains("/git/ref/heads/") {
+                        (200, serde_json::json!({"object": {"sha": st.head}}))
+                    } else if method == "GET" && path.contains("/git/commits/") {
+                        (200, serde_json::json!({"tree": {"sha": "tree-base"}}))
+                    } else if method == "POST" && path.ends_with("/git/blobs") {
+                        st.blob_count += 1;
+                        (201, serde_json::json!({"sha": format!("blob-{}", st.blob_count)}))
+                    } else if method == "POST" && path.ends_with("/git/trees") {
+                        (201, serde_json::json!({"sha": "tree-new"}))
+                    } else if method == "POST" && path.ends_with("/git/commits") {
+                        (201, serde_json::json!({"sha": "dddddddddddddddddddddddddddddddddddddddd"}))
+                    } else if method == "PATCH" && path.contains("/git/refs/heads/") {
+                        if st.fail_update_ref {
+                            (500, serde_json::json!({"message": "boom"}))
+                        } else {
+                            (200, serde_json::json!({"object": {"sha": "dddddddddddddddddddddddddddddddddddddddd"}}))
+                        }
+                    } else if method == "GET" && path.contains("/issues/") {
+                        (200, serde_json::json!({
+                            "state": st.issue_state,
+                            "html_url": "https://example.invalid/issues/42",
+                        }))
+                    } else if method == "POST" && path.ends_with("/comments") {
+                        (201, serde_json::json!({
+                            "id": 7,
+                            "html_url": "https://example.invalid/issues/42#issuecomment-7",
+                        }))
+                    } else if method == "PATCH" && path.contains("/issues/") {
+                        st.issue_state = "closed".to_string();
+                        (200, serde_json::json!({
+                            "state": "closed",
+                            "html_url": "https://example.invalid/issues/42",
+                        }))
+                    } else {
+                        (404, serde_json::json!({"message": "not found"}))
+                    }
+                };
+                let payload = payload.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+            }
+        });
+        MockGithub {
+            base: format!("http://127.0.0.1:{port}"),
+            state,
+        }
+    }
+
+    fn gateway_with_mock(db: &str, mock: &MockGithub, token: Option<&str>) -> Gateway {
+        Gateway::open_with_config(
+            db,
+            GithubConfig {
+                token: token.map(|t| t.to_string()),
+                api_base: mock.base.clone(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn commit_token(g: &Gateway, id: &str) -> String {
+        let v = g.request_token(commit_params(id), NOW);
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        v["token"].as_str().unwrap().to_string()
+    }
+
+    fn exec_commit_params(id: &str, token: &str, key: Option<&str>) -> GithubCommitParams {
+        GithubCommitParams {
+            session_id: id.into(),
+            token: token.into(),
+            owner: "ThunderstrikerAsterism".into(),
+            repo: "ai-gateway".into(),
+            branch: "main".into(),
+            message: "fix: 청구 운임 표기 수정 [ci checkpoint]".into(),
+            files: vec![FileChange {
+                path: "src/main.rs".into(),
+                content: "fn main() {}\n".into(),
+            }],
+            deleted_paths: vec![],
+            base_sha: SHA.into(),
+            idempotency_key: key.map(|k| k.to_string()),
+        }
+    }
+
+    #[test]
+    fn github_commit_executes_and_replays_idempotently() {
+        let mock = mock_github(SHA);
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        let token = commit_token(&g, &id);
+        let v = g.exec_github_commit(exec_commit_params(&id, &token, Some("k1")), NOW);
+        assert_eq!(v["verdict"], "EXECUTED", "{v}");
+        assert_eq!(v["new_sha"], "dddddddddddddddddddddddddddddddddddddddd");
+        let reqs = mock.state.lock().unwrap().requests.clone();
+        let routes: Vec<String> = reqs.iter().map(|(m, p, _, _)| format!("{m} {p}")).collect();
+        assert!(routes.iter().any(|r| r.contains("GET /repos/ThunderstrikerAsterism/ai-gateway/git/ref/heads/main")), "{routes:?}");
+        assert!(routes.iter().any(|r| r.ends_with("/git/blobs")), "{routes:?}");
+        assert!(routes.iter().any(|r| r.ends_with("/git/trees")), "{routes:?}");
+        assert!(routes.iter().any(|r| r == "POST /repos/ThunderstrikerAsterism/ai-gateway/git/commits"), "{routes:?}");
+        assert!(routes.iter().any(|r| r.contains("PATCH") && r.contains("/git/refs/heads/main")), "{routes:?}");
+        assert!(reqs.iter().all(|(_, _, auth, _)| auth.contains("Bearer ghp_test_secret")));
+        // Audit log contains neither credential nor gateway token.
+        {
+            let inner = g.inner.lock().unwrap();
+            let mut stmt = inner
+                .db
+                .prepare("SELECT COALESCE(detail_json,'') || COALESCE(reason,'') FROM audit_log")
+                .unwrap();
+            let rows: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap()
+                .collect::<Result<_, _>>().unwrap();
+            assert!(rows.iter().all(|r| !r.contains("ghp_test_secret") && !r.contains(&token)));
+        }
+        assert_eq!(audit_count(&g, "github_commit", "EXECUTED"), 1);
+        // Replay with the same key: cached result, zero new API calls,
+        // even though the token is already burned.
+        let before = mock.state.lock().unwrap().requests.len();
+        let v = g.exec_github_commit(exec_commit_params(&id, &token, Some("k1")), NOW);
+        assert_eq!(v["verdict"], "EXECUTED", "{v}");
+        assert_eq!(v["idempotent_replay"], true);
+        assert_eq!(mock.state.lock().unwrap().requests.len(), before);
+        // Same key, different payload: conflict.
+        let mut p = exec_commit_params(&id, &token, Some("k1"));
+        p.message = "fix: 다른 메시지".into();
+        let v = g.exec_github_commit(p, NOW);
+        assert_eq!(v["code"], "idempotency_conflict", "{v}");
+    }
+
+    #[test]
+    fn github_commit_without_credential_refuses_and_keeps_token() {
+        let mock = mock_github(SHA);
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let id = confirmed(&g);
+        let token = commit_token(&g, &id);
+        let v = g.exec_github_commit(exec_commit_params(&id, &token, None), NOW);
+        assert_eq!(v["code"], "github_token_missing", "{v}");
+        assert_eq!(v["token_burned"], false);
+        assert!(mock.state.lock().unwrap().requests.is_empty());
+        // Token is still usable.
+        let v = consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW);
+        assert_eq!(v["verdict"], "CONSUMED");
+        assert_eq!(g.status()["github_write_proxy"]["credential_configured"], false);
+    }
+
+    #[test]
+    fn github_commit_remote_head_mismatch_refuses_and_keeps_token() {
+        let mock = mock_github("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        let token = commit_token(&g, &id);
+        let v = g.exec_github_commit(exec_commit_params(&id, &token, None), NOW);
+        assert_eq!(v["code"], "base_sha_mismatch_remote", "{v}");
+        assert_eq!(v["token_burned"], false);
+        let v = consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW);
+        assert_eq!(v["verdict"], "CONSUMED");
+    }
+
+    #[test]
+    fn github_commit_execution_rechecks_hard_rules() {
+        let mock = mock_github(SHA);
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        // Token issued for a clean message cannot execute a forbidden one.
+        let token = commit_token(&g, &id);
+        let mut p = exec_commit_params(&id, &token, None);
+        p.message = "fix: 반도허브 표기".into();
+        let v = g.exec_github_commit(p, NOW);
+        assert_eq!(v["code"], "forbidden_term", "{v}");
+        assert_eq!(v["token_burned"], false);
+        // Deletion execution needs an approval-backed token.
+        let issued = request(&g, &id, "commit", vec!["src"]);
+        let token2 = issued["token"].as_str().unwrap().to_string();
+        let mut p = exec_commit_params(&id, &token2, None);
+        p.deleted_paths = vec!["src/old_engine.rs".into()];
+        let v = g.exec_github_commit(p, NOW);
+        assert_eq!(v["code"], "approval_required", "{v}");
+        assert_eq!(v["token_burned"], false);
+        assert!(mock.state.lock().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn github_api_failure_after_burn_leaves_token_burned() {
+        let mock = mock_github(SHA);
+        mock.state.lock().unwrap().fail_update_ref = true;
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        let token = commit_token(&g, &id);
+        let v = g.exec_github_commit(exec_commit_params(&id, &token, Some("k-fail")), NOW);
+        assert_eq!(v["verdict"], "FAILED", "{v}");
+        assert_eq!(v["stage"], "update_ref");
+        assert_eq!(v["token_burned"], true);
+        assert_eq!(audit_count(&g, "github_commit", "FAILED"), 1);
+        // Same token cannot be reused; a fresh token may retry the key.
+        let v = g.exec_github_commit(exec_commit_params(&id, &token, Some("k-fail")), NOW);
+        assert_eq!(v["code"], "token_reused", "{v}");
+        mock.state.lock().unwrap().fail_update_ref = false;
+        let token2 = commit_token(&g, &id);
+        let v = g.exec_github_commit(exec_commit_params(&id, &token2, Some("k-fail")), NOW);
+        assert_eq!(v["verdict"], "EXECUTED", "{v}");
+    }
+
+    #[test]
+    fn github_issue_comment_executes() {
+        let mock = mock_github(SHA);
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        let issued = request(&g, &id, "issue_comment", vec!["src"]);
+        let token = issued["token"].as_str().unwrap().to_string();
+        let v = g.exec_github_issue_comment(
+            GithubIssueCommentParams {
+                session_id: id.clone(),
+                token,
+                owner: "ThunderstrikerAsterism".into(),
+                repo: "ai-gateway".into(),
+                issue_number: 42,
+                body: "진행 상황 공유".into(),
+                base_sha: SHA.into(),
+                idempotency_key: Some("c1".into()),
+            },
+            NOW,
+        );
+        assert_eq!(v["verdict"], "EXECUTED", "{v}");
+        assert!(v["comment_url"].as_str().unwrap().contains("issuecomment-7"));
+        assert_eq!(audit_count(&g, "github_issue_comment", "EXECUTED"), 1);
+    }
+
+    #[test]
+    fn github_issue_close_requires_evidence_and_approval() {
+        let db = temp_db();
+        let mock = mock_github(SHA);
+        let g = gateway_with_mock(&db, &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        // Without approval there is no token at all.
+        let v = request(&g, &id, "issue_close", vec!["src"]);
+        assert_eq!(v["code"], "approval_required", "{v}");
+        let approval_id = v["approval_id"].as_str().unwrap().to_string();
+        cli_approve(&db, &approval_id, NOW).unwrap();
+        let issued = g.request_token(
+            TokenRequestParams {
+                session_id: id.clone(),
+                action: "issue_close".into(),
+                paths: vec!["src".into()],
+                reason: "close".into(),
+                base_sha: SHA.into(),
+                approval_id: Some(approval_id),
+                ..Default::default()
+            },
+            NOW,
+        );
+        assert_eq!(issued["verdict"], "ISSUED", "{issued}");
+        let token = issued["token"].as_str().unwrap().to_string();
+        let close = |evidence: Option<&str>, evidence_sha: Option<&str>| {
+            g.exec_github_issue_close(
+                GithubIssueCloseParams {
+                    session_id: id.clone(),
+                    token: token.clone(),
+                    owner: "ThunderstrikerAsterism".into(),
+                    repo: "ai-gateway".into(),
+                    issue_number: 42,
+                    evidence: evidence.map(|e| e.to_string()),
+                    evidence_sha: evidence_sha.map(|e| e.to_string()),
+                    base_sha: SHA.into(),
+                    idempotency_key: Some("close-42".into()),
+                },
+                NOW,
+            )
+        };
+        // M3 acceptance core: no evidence => refused, token kept.
+        let v = close(None, None);
+        assert_eq!(v["code"], "evidence_required", "{v}");
+        assert_eq!(v["token_burned"], false);
+        // Evidence bound to another SHA => refused.
+        let v = close(Some("cargo test PASS"), Some("331c901b3d0b212af001e558faeea57c26cb8ade"));
+        assert_eq!(v["code"], "evidence_sha_mismatch", "{v}");
+        assert!(mock.state.lock().unwrap().requests.is_empty());
+        // Proper evidence: comment posted, then issue closed.
+        let v = close(Some(&format!("cargo test 17개 PASS on {SHA}")), Some(SHA));
+        assert_eq!(v["verdict"], "EXECUTED", "{v}");
+        assert_eq!(mock.state.lock().unwrap().issue_state, "closed");
+        let reqs = mock.state.lock().unwrap().requests.clone();
+        assert!(reqs.iter().any(|(m, p, _, b)| m == "POST" && p.ends_with("/comments") && b.contains(SHA)));
+        assert!(reqs.iter().any(|(m, p, _, _)| m == "PATCH" && p.ends_with("/issues/42")));
+        assert_eq!(audit_count(&g, "github_issue_close", "EXECUTED"), 1);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn session_close_requires_sha_bound_evidence() {
+        let g = gateway();
+        let id = confirmed(&g);
+        let v = g.exec_session_close(
+            SessionCloseParams {
+                session_id: id.clone(),
+                summary: "작업 완료".into(),
+                evidence_refs: vec![],
+                evidence_sha: Some(SHA.into()),
+            },
+            NOW,
+        );
+        assert_eq!(v["code"], "evidence_required", "{v}");
+        let v = g.exec_session_close(
+            SessionCloseParams {
+                session_id: id.clone(),
+                summary: "작업 완료".into(),
+                evidence_refs: vec!["cargo test PASS".into()],
+                evidence_sha: Some("331c901b3d0b212af001e558faeea57c26cb8ade".into()),
+            },
+            NOW,
+        );
+        assert_eq!(v["code"], "evidence_sha_mismatch", "{v}");
+        let v = g.exec_session_close(
+            SessionCloseParams {
+                session_id: id.clone(),
+                summary: "작업 완료".into(),
+                evidence_refs: vec![format!("cargo test PASS on {SHA}")],
+                evidence_sha: Some(SHA.into()),
+            },
+            NOW,
+        );
+        assert_eq!(v["verdict"], "CLOSED", "{v}");
+        // A closed session cannot request tokens.
+        let v = request(&g, &id, "commit", vec!["src/main.rs"]);
+        assert_eq!(v["code"], "session_closed", "{v}");
+        let evidence_rows: i64 = g
+            .inner
+            .lock()
+            .unwrap()
+            .db
+            .query_row("SELECT COUNT(*) FROM evidence WHERE sha = ?1", params![SHA], |r| r.get(0))
+            .unwrap();
+        assert_eq!(evidence_rows, 1);
     }
 
 }
