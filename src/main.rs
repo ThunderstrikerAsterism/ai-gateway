@@ -29,12 +29,14 @@
 //!   token. A client idempotency key makes a completed execution
 //!   replayable without re-executing.
 //!
-//! Live sessions/tokens are in-memory: a gateway restart invalidates them
-//! (fail-closed). The database is the durable audit/approval/rules record.
-//! All state transitions run under one lock, so parallel MCP requests
-//! cannot interleave a check with the mutation it guards.
+//! Sessions and tokens are persisted in SQLite (hash only for tokens):
+//! real MCP clients such as Codex spawn a fresh gateway process per
+//! turn, so in-memory state would lose the declared session between
+//! calls. State transitions that must be atomic across processes
+//! (session/token id allocation, approval burn, token burn) run in
+//! BEGIN IMMEDIATE transactions with conditional UPDATEs, so two
+//! gateway processes sharing one DB cannot both spend a token.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -88,6 +90,12 @@ const DEFAULT_FORBIDDEN_TERMS: &[&str] = &[
 
 /// A pending approval request lives this long; once approved, the
 /// approval itself must be used within APPROVED_TTL_SECONDS.
+/// A declared session stays usable this long after declaration, then
+/// it is expired and must be re-declared. Tokens keep their own
+/// shorter expiry; expired tokens/sessions are refused, not deleted,
+/// so the audit trail stays intact.
+const SESSION_TTL_SECONDS: i64 = 24 * 60 * 60;
+
 const APPROVAL_REQUEST_TTL_SECONDS: i64 = 1800;
 const APPROVED_TTL_SECONDS: i64 = 600;
 
@@ -99,6 +107,13 @@ struct Session {
     base_sha: String,
     confirmed: bool,
     closed: bool,
+    created_at: i64,
+}
+
+impl Session {
+    fn expired(&self, now: i64) -> bool {
+        !self.closed && now > self.created_at + SESSION_TTL_SECONDS
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,11 +140,16 @@ struct GithubConfig {
 }
 
 impl GithubConfig {
+    /// An empty/whitespace token counts as no credential. This matters
+    /// for `${AI_GATEWAY_GITHUB_TOKEN:-}` in client settings: when the
+    /// variable is unset the gateway receives an empty string and must
+    /// refuse write proxying, not call GitHub with a blank credential.
+    fn token_from_value(raw: Option<String>) -> Option<String> {
+        raw.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+    }
+
     fn from_env() -> Self {
-        let token = std::env::var("AI_GATEWAY_GITHUB_TOKEN")
-            .ok()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
+        let token = Self::token_from_value(std::env::var("AI_GATEWAY_GITHUB_TOKEN").ok());
         let api_base = std::env::var("AI_GATEWAY_GITHUB_API_BASE")
             .ok()
             .map(|b| b.trim().trim_end_matches('/').to_string())
@@ -141,13 +161,8 @@ impl GithubConfig {
 
 struct Inner {
     github: GithubConfig,
-    sessions: HashMap<String, Session>,
-    /// Keyed by SHA-256 hex of the token plaintext.
-    tokens: HashMap<String, TokenRecord>,
     db: Connection,
     db_label: String,
-    next_session: u64,
-    next_token: u64,
 }
 
 #[derive(Clone)]
@@ -502,6 +517,138 @@ impl Inner {
         })
     }
 
+    fn tx_begin(&self) -> Result<(), String> {
+        self.db
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| e.to_string())
+    }
+
+    fn tx_commit(&self) -> Result<(), String> {
+        self.db.execute_batch("COMMIT").map_err(|e| e.to_string())
+    }
+
+    fn tx_rollback(&self) {
+        let _ = self.db.execute_batch("ROLLBACK");
+    }
+
+    /// Allocate the next durable id (sess-N / tok-N) inside the
+    /// caller's transaction. The counter lives in the DB and is seeded
+    /// from existing ids at migration time, so a restarted process
+    /// never reissues an id that already exists.
+    fn next_id(&self, counter: &str, prefix: &str) -> Result<String, String> {
+        self.db
+            .execute(
+                "UPDATE gateway_counters SET value = value + 1 WHERE name = ?1",
+                params![counter],
+            )
+            .map_err(|e| e.to_string())?;
+        let value: i64 = self
+            .db
+            .query_row(
+                "SELECT value FROM gateway_counters WHERE name = ?1",
+                params![counter],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(format!("{prefix}-{value}"))
+    }
+
+    fn load_session(&self, session_id: &str) -> Result<Option<Session>, String> {
+        self.db
+            .query_row(
+                "SELECT goal, scope_paths, forbidden, base_sha, state, created_at
+                 FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| {
+                    let parse = |raw: String| -> Vec<String> {
+                        serde_json::from_str(&raw).unwrap_or_default()
+                    };
+                    let state: String = r.get(4)?;
+                    Ok(Session {
+                        goal: r.get(0)?,
+                        scope_paths: parse(r.get(1)?),
+                        forbidden: parse(r.get(2)?),
+                        base_sha: r.get(3)?,
+                        confirmed: state == "CONFIRMED" || state == "CLOSED",
+                        closed: state == "CLOSED",
+                        created_at: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    })
+                },
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other.to_string()),
+            })
+    }
+
+    fn load_token_by_hash(&self, token_hash: &str) -> Result<Option<TokenRecord>, String> {
+        self.db
+            .query_row(
+                "SELECT id, session_id, action, paths, base_sha, expires_at, used_at, approved
+                 FROM tokens WHERE token_hash = ?1",
+                params![token_hash],
+                |r| {
+                    Ok(TokenRecord {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        action: r.get(2)?,
+                        paths: serde_json::from_str(&r.get::<_, String>(3)?)
+                            .unwrap_or_default(),
+                        base_sha: r.get(4)?,
+                        expires_at: r.get(5)?,
+                        used: r.get::<_, Option<i64>>(6)?.is_some(),
+                        approved: r.get::<_, i64>(7)? != 0,
+                    })
+                },
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other.to_string()),
+            })
+    }
+
+    /// Atomically burn a token and record it, in one transaction.
+    /// Returns Ok(false) when another process already burned it.
+    fn burn_token_tx(
+        &self,
+        now: i64,
+        record: &TokenRecord,
+        paths: &[String],
+        reason: &str,
+    ) -> Result<bool, String> {
+        self.tx_begin()?;
+        let changed = self.db.execute(
+            "UPDATE tokens SET used_at = ?1 WHERE id = ?2 AND used_at IS NULL AND expires_at >= ?1",
+            params![now, record.id],
+        );
+        match changed {
+            Ok(0) => {
+                self.tx_rollback();
+                Ok(false)
+            }
+            Ok(_) => {
+                let audited = self.audit(
+                    now, Some(&record.session_id), "token_consume", Some(&record.action),
+                    "CONSUMED", reason, Some(&record.id),
+                    &serde_json::json!({"paths": paths, "base_sha": record.base_sha}),
+                );
+                match audited.and_then(|()| self.tx_commit()) {
+                    Ok(()) => Ok(true),
+                    Err(e) => {
+                        self.tx_rollback();
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) => {
+                self.tx_rollback();
+                Err(e.to_string())
+            }
+        }
+    }
+
     fn reject_token_request(
         &self,
         now: i64,
@@ -619,6 +766,37 @@ fn open_db(db_path: &str) -> anyhow::Result<Connection> {
             payload_hash TEXT, status TEXT, result_json TEXT,
             created_at INTEGER, updated_at INTEGER);",
     )?;
+    // Migrations for databases created by earlier milestones (the
+    // user's existing ai-gateway.db included): add columns/tables
+    // only when missing, never drop or rewrite existing rows.
+    let add_column = |table: &str, column: &str, decl: &str| -> anyhow::Result<()> {
+        let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !cols.iter().any(|c| c == column) {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+        }
+        Ok(())
+    };
+    add_column("sessions", "confirmed_at", "INTEGER")?;
+    add_column("sessions", "closed_at", "INTEGER")?;
+    add_column("sessions", "updated_at", "INTEGER")?;
+    add_column("tokens", "approved", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column("tokens", "approval_id", "TEXT")?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS gateway_counters (
+            name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_tokens_token_hash ON tokens(token_hash);
+         CREATE INDEX IF NOT EXISTS idx_tokens_session ON tokens(session_id);
+         INSERT OR IGNORE INTO gateway_counters (name, value) VALUES ('session', 0), ('token', 0);
+         UPDATE gateway_counters SET value = MAX(value, COALESCE(
+            (SELECT MAX(CAST(substr(id, 6) AS INTEGER)) FROM sessions
+             WHERE id GLOB 'sess-[0-9]*'), 0)) WHERE name = 'session';
+         UPDATE gateway_counters SET value = MAX(value, COALESCE(
+            (SELECT MAX(CAST(substr(id, 5) AS INTEGER)) FROM tokens
+             WHERE id GLOB 'tok-[0-9]*'), 0)) WHERE name = 'token';",
+    )?;
     for term in DEFAULT_FORBIDDEN_TERMS {
         db.execute(
             "INSERT OR IGNORE INTO rules (kind, pattern, severity, enabled, created_at, updated_at)
@@ -639,20 +817,31 @@ impl Gateway {
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
                 github,
-                sessions: HashMap::new(),
-                tokens: HashMap::new(),
                 db,
                 db_label: db_path.to_string(),
-                next_session: 0,
-                next_token: 0,
             })),
         })
     }
 
     fn status(&self) -> serde_json::Value {
         let inner = self.inner.lock().unwrap();
-        let confirmed = inner.sessions.values().filter(|s| s.confirmed).count();
-        let tokens_used = inner.tokens.values().filter(|t| t.used).count();
+        let count = |sql: &str| -> i64 {
+            inner.db.query_row(sql, [], |r| r.get(0)).unwrap_or(-1)
+        };
+        let sessions_declared = count("SELECT COUNT(*) FROM sessions");
+        let confirmed = count(
+            "SELECT COUNT(*) FROM sessions WHERE state IN ('CONFIRMED', 'CLOSED')",
+        );
+        let tokens_issued = count("SELECT COUNT(*) FROM tokens");
+        let tokens_used = count("SELECT COUNT(*) FROM tokens WHERE used_at IS NOT NULL");
+        let tokens_active = inner
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM tokens WHERE used_at IS NULL AND expires_at >= ?1",
+                params![now_unix()],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(-1);
         let audit_events: i64 = inner
             .db
             .query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))
@@ -688,18 +877,18 @@ impl Gateway {
             "approval_channel": "local CLI only (ai-gateway approve <approval_id>); no MCP approve tool",
             "rules_enabled": rules_enabled,
             "approvals_pending": approvals_pending,
-            "sessions_declared": inner.sessions.len(),
+            "sessions_declared": sessions_declared,
             "sessions_confirmed": confirmed,
-            "tokens_issued": inner.tokens.len(),
+            "tokens_issued": tokens_issued,
             "tokens_used": tokens_used,
-            "tokens_active": inner.tokens.len() - tokens_used,
+            "tokens_active": tokens_active,
             "audit_db": inner.db_label,
             "audit_events": audit_events,
         })
     }
 
     fn declare(&self, p: SessionDeclareParams, now: i64) -> serde_json::Value {
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
         let scope: Vec<String> = p.scope_paths.iter().filter_map(|s| normalize_path(s)).collect();
         if p.goal.trim().is_empty() || scope.is_empty() || p.base_sha.trim().is_empty() {
             if inner.audit(
@@ -714,8 +903,6 @@ impl Gateway {
                 "reason": "goal, scope_paths, base_sha are all required; an undeclared session is read-only",
             });
         }
-        inner.next_session += 1;
-        let id = format!("sess-{}", inner.next_session);
         let forbidden: Vec<String> =
             p.forbidden.iter().filter_map(|s| normalize_path(s)).collect();
         let session = Session {
@@ -725,30 +912,41 @@ impl Gateway {
             base_sha: p.base_sha,
             confirmed: false,
             closed: false,
+            created_at: now,
         };
-        if inner.db.execute(
-            "INSERT INTO sessions (id, goal, scope_paths, forbidden, base_sha, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'DECLARED', ?6)",
-            params![
-                id,
-                session.goal,
-                serde_json::json!(session.scope_paths).to_string(),
-                serde_json::json!(session.forbidden).to_string(),
-                session.base_sha,
-                now
-            ],
-        ).is_err() {
-            return Inner::audit_unavailable();
-        }
-        if inner.audit(
-            now, Some(&id), "session_declare", None, "DECLARED", "", None,
-            &serde_json::json!({"goal": session.goal, "scope_paths": session.scope_paths,
-                                 "forbidden": session.forbidden, "base_sha": session.base_sha}),
-        ).is_err() {
-            let _ = inner.db.execute("DELETE FROM sessions WHERE id = ?1", params![id]);
-            return Inner::audit_unavailable();
-        }
-        inner.sessions.insert(id.clone(), session);
+        // Id allocation, session row, and audit row commit together:
+        // a restarted process resumes from the DB counter and never
+        // reissues an existing session id.
+        let declared = (|| -> Result<String, String> {
+            inner.tx_begin()?;
+            let id = inner.next_id("session", "sess")?;
+            inner.db.execute(
+                "INSERT INTO sessions (id, goal, scope_paths, forbidden, base_sha, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'DECLARED', ?6, ?6)",
+                params![
+                    id,
+                    session.goal,
+                    serde_json::json!(session.scope_paths).to_string(),
+                    serde_json::json!(session.forbidden).to_string(),
+                    session.base_sha,
+                    now
+                ],
+            ).map_err(|e| e.to_string())?;
+            inner.audit(
+                now, Some(&id), "session_declare", None, "DECLARED", "", None,
+                &serde_json::json!({"goal": session.goal, "scope_paths": session.scope_paths,
+                                     "forbidden": session.forbidden, "base_sha": session.base_sha}),
+            )?;
+            inner.tx_commit()?;
+            Ok(id)
+        })();
+        let id = match declared {
+            Ok(id) => id,
+            Err(_) => {
+                inner.tx_rollback();
+                return Inner::audit_unavailable();
+            }
+        };
         serde_json::json!({
             "verdict": "DECLARED",
             "session_id": id,
@@ -758,8 +956,12 @@ impl Gateway {
     }
 
     fn confirm(&self, p: InstructionConfirmParams, now: i64) -> serde_json::Value {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(session) = inner.sessions.get(&p.session_id).cloned() else {
+        let inner = self.inner.lock().unwrap();
+        let loaded = match inner.load_session(&p.session_id) {
+            Ok(v) => v,
+            Err(_) => return Inner::audit_unavailable(),
+        };
+        let Some(session) = loaded else {
             if inner.audit(
                 now, Some(&p.session_id), "instruction_confirm", None, "REJECTED",
                 "unknown session_id", None, &serde_json::json!({}),
@@ -783,6 +985,18 @@ impl Gateway {
                 "reason": "session is closed; declare a new session",
             });
         }
+        if session.expired(now) {
+            if inner.audit(
+                now, Some(&p.session_id), "instruction_confirm", None, "REJECTED",
+                "session expired; declare a new session", None, &serde_json::json!({}),
+            ).is_err() {
+                return Inner::audit_unavailable();
+            }
+            return serde_json::json!({
+                "verdict": "REJECTED", "code": "session_expired",
+                "reason": "session expired; declare a new session",
+            });
+        }
         // The two rules whose violation caused the most 별무리 incidents
         // (unapproved removal, evidence inheritance) must be restated.
         let mentions_approval = p.restated_constraints.contains("승인");
@@ -802,19 +1016,37 @@ impl Gateway {
                 "core_constraints": CORE_CONSTRAINTS,
             });
         }
-        if inner.audit(
-            now, Some(&p.session_id), "instruction_confirm", None, "CONFIRMED", "", None,
-            &serde_json::json!({"goal": session.goal}),
-        ).is_err() {
-            return Inner::audit_unavailable();
+        let confirmed = (|| -> Result<bool, String> {
+            inner.tx_begin()?;
+            let changed = inner.db.execute(
+                "UPDATE sessions SET state = 'CONFIRMED', confirmed_at = ?1, updated_at = ?1
+                 WHERE id = ?2 AND state != 'CLOSED'",
+                params![now, p.session_id],
+            ).map_err(|e| e.to_string())?;
+            if changed == 0 {
+                inner.tx_rollback();
+                return Ok(false);
+            }
+            inner.audit(
+                now, Some(&p.session_id), "instruction_confirm", None, "CONFIRMED", "", None,
+                &serde_json::json!({"goal": session.goal}),
+            )?;
+            inner.tx_commit()?;
+            Ok(true)
+        })();
+        match confirmed {
+            Ok(true) => {}
+            Ok(false) => {
+                return serde_json::json!({
+                    "verdict": "REJECTED", "code": "session_closed",
+                    "reason": "session is closed; declare a new session",
+                });
+            }
+            Err(_) => {
+                inner.tx_rollback();
+                return Inner::audit_unavailable();
+            }
         }
-        if let Some(s) = inner.sessions.get_mut(&p.session_id) {
-            s.confirmed = true;
-        }
-        let _ = inner.db.execute(
-            "UPDATE sessions SET state = 'CONFIRMED' WHERE id = ?1",
-            params![p.session_id],
-        );
         serde_json::json!({
             "verdict": "CONFIRMED",
             "session_id": p.session_id,
@@ -827,7 +1059,7 @@ impl Gateway {
     }
 
     fn request_token(&self, p: TokenRequestParams, now: i64) -> serde_json::Value {
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
 
         if !ACTIONS.contains(&p.action.as_str()) {
             return inner.reject_token_request(
@@ -835,7 +1067,11 @@ impl Gateway {
                 "action must be one of file_write, commit, issue_comment, issue_close, policy_change",
             );
         }
-        let Some(session) = inner.sessions.get(&p.session_id).cloned() else {
+        let loaded = match inner.load_session(&p.session_id) {
+            Ok(v) => v,
+            Err(_) => return Inner::audit_unavailable(),
+        };
+        let Some(session) = loaded else {
             return inner.reject_token_request(
                 now, &p, "unknown_session",
                 "unknown session_id; declare and confirm a session first",
@@ -851,6 +1087,12 @@ impl Gateway {
             return inner.reject_token_request(
                 now, &p, "session_closed",
                 "session is closed; declare a new session",
+            );
+        }
+        if session.expired(now) {
+            return inner.reject_token_request(
+                now, &p, "session_expired",
+                "session expired; declare a new session",
             );
         }
         if p.base_sha != session.base_sha {
@@ -1089,24 +1331,28 @@ impl Gateway {
         }
         let token_plain: String = secret.iter().map(|b| format!("{b:02x}")).collect();
         let token_hash = sha256_hex(token_plain.as_bytes());
-        inner.next_token += 1;
-        let token_id = format!("tok-{}", inner.next_token);
         let expires_at = now + ttl;
-        let record = TokenRecord {
-            id: token_id.clone(),
-            session_id: p.session_id.clone(),
-            action: p.action.clone(),
-            paths: paths.clone(),
-            base_sha: p.base_sha.clone(),
-            expires_at,
-            used: false,
-            approved: approved_id.is_some(),
-        };
-        if inner
-            .db
-            .execute(
-                "INSERT INTO tokens (id, session_id, action, paths, base_sha, token_hash, expires_at, used_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+        // Approval burn, token row (hash only), and audit row commit
+        // together. The approval UPDATE is conditional, so two
+        // processes racing with the same approval_id cannot both
+        // issue; the loser is refused as approval_invalid.
+        let issued = (|| -> Result<Result<String, ()>, String> {
+            inner.tx_begin()?;
+            if let Some(id) = &approved_id {
+                let changed = inner.db.execute(
+                    "UPDATE approvals SET status = 'used', used_at = ?1
+                     WHERE id = ?2 AND status = 'approved' AND used_at IS NULL AND expires_at >= ?1",
+                    params![now, id],
+                ).map_err(|e| e.to_string())?;
+                if changed == 0 {
+                    inner.tx_rollback();
+                    return Ok(Err(()));
+                }
+            }
+            let token_id = inner.next_id("token", "tok")?;
+            inner.db.execute(
+                "INSERT INTO tokens (id, session_id, action, paths, base_sha, token_hash, expires_at, used_at, created_at, approved, approval_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10)",
                 params![
                     token_id,
                     p.session_id,
@@ -1115,37 +1361,35 @@ impl Gateway {
                     p.base_sha,
                     token_hash,
                     expires_at,
-                    now
+                    now,
+                    if approved_id.is_some() { 1 } else { 0 },
+                    approved_id
                 ],
-            )
-            .is_err()
-        {
-            return Inner::audit_unavailable();
-        }
-        if inner
-            .audit(
+            ).map_err(|e| e.to_string())?;
+            inner.audit(
                 now, Some(&p.session_id), "token_request", Some(&p.action), "ISSUED", "",
                 Some(&token_id),
                 &serde_json::json!({"paths": paths, "base_sha": p.base_sha,
                                      "expires_at": expires_at, "reason": p.reason,
                                      "approval_id": approved_id}),
-            )
-            .is_err()
-        {
-            // Fail-closed: an unrecorded issuance does not happen, and
-            // the approval is not burned.
-            let _ = inner
-                .db
-                .execute("DELETE FROM tokens WHERE id = ?1", params![token_id]);
-            return Inner::audit_unavailable();
-        }
-        if let Some(id) = &approved_id {
-            let _ = inner.db.execute(
-                "UPDATE approvals SET status = 'used', used_at = ?1 WHERE id = ?2",
-                params![now, id],
-            );
-        }
-        inner.tokens.insert(token_hash, record);
+            )?;
+            inner.tx_commit()?;
+            Ok(Ok(token_id))
+        })();
+        let token_id = match issued {
+            Ok(Ok(id)) => id,
+            Ok(Err(())) => {
+                return inner.reject_token_request_detail(
+                    now, &p, "approval_invalid",
+                    "approval_id was already used by a concurrent request",
+                    serde_json::json!({"approval_id": approved_id}),
+                );
+            }
+            Err(_) => {
+                inner.tx_rollback();
+                return Inner::audit_unavailable();
+            }
+        };
         serde_json::json!({
             "verdict": "ISSUED",
             "token_id": token_id,
@@ -1159,9 +1403,13 @@ impl Gateway {
     }
 
     fn consume_token(&self, p: TokenConsumeParams, now: i64) -> serde_json::Value {
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
         let token_hash = sha256_hex(p.token.as_bytes());
-        let Some(record) = inner.tokens.get(&token_hash).cloned() else {
+        let loaded = match inner.load_token_by_hash(&token_hash) {
+            Ok(v) => v,
+            Err(_) => return Inner::audit_unavailable(),
+        };
+        let Some(record) = loaded else {
             return inner.reject_token_consume(
                 now, &p, "unknown_token", "token was not issued by this gateway", None,
             );
@@ -1212,25 +1460,19 @@ impl Gateway {
                 );
             }
         }
-        // All checks passed under the lock. Record first (fail-closed:
-        // an unrecorded consumption does not burn the token), then burn.
-        if inner
-            .audit(
-                now, Some(&p.session_id), "token_consume", Some(&p.action), "CONSUMED", "",
-                Some(&record.id),
-                &serde_json::json!({"paths": p.paths, "base_sha": p.base_sha}),
-            )
-            .is_err()
-        {
-            return Inner::audit_unavailable();
+        // All checks passed. The burn itself is a conditional UPDATE
+        // inside a transaction with the audit row, so a second gateway
+        // process racing the same token gets token_reused, and an
+        // audit failure leaves the token unburned (fail-closed).
+        match inner.burn_token_tx(now, &record, &p.paths, "") {
+            Ok(true) => {}
+            Ok(false) => {
+                return inner.reject_token_consume(
+                    now, &p, "token_reused", "token has already been consumed", tid,
+                );
+            }
+            Err(_) => return Inner::audit_unavailable(),
         }
-        if let Some(t) = inner.tokens.get_mut(&token_hash) {
-            t.used = true;
-        }
-        let _ = inner.db.execute(
-            "UPDATE tokens SET used_at = ?1 WHERE id = ?2",
-            params![now, record.id],
-        );
         serde_json::json!({
             "verdict": "CONSUMED",
             "token_id": record.id,
@@ -1364,7 +1606,17 @@ impl Inner {
             Err((code.to_string(), reason.to_string(), id))
         };
         let token_hash = sha256_hex(token_plain.as_bytes());
-        let Some(record) = self.tokens.get(&token_hash) else {
+        let loaded = match self.load_token_by_hash(&token_hash) {
+            Ok(v) => v,
+            Err(_) => {
+                return err(
+                    "audit_log_unavailable",
+                    "gateway database read failed; refusing fail-closed",
+                    None,
+                )
+            }
+        };
+        let Some(record) = loaded else {
             return err("unknown_token", "token was not issued by this gateway", None);
         };
         let id = Some(record.id.clone());
@@ -1398,7 +1650,7 @@ impl Inner {
                 }
             }
         }
-        Ok(record.clone())
+        Ok(record)
     }
 
     fn session_gate(
@@ -1408,7 +1660,13 @@ impl Inner {
         session_id: &str,
         action: &str,
     ) -> Result<Session, serde_json::Value> {
-        let Some(session) = self.sessions.get(session_id).cloned() else {
+        let loaded = match self.load_session(session_id) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(Self::audit_unavailable());
+            }
+        };
+        let Some(session) = loaded else {
             return Err(self.github_reject(
                 now, event, session_id, action, "unknown_session",
                 "unknown session_id; declare and confirm a session first", None,
@@ -1425,6 +1683,12 @@ impl Inner {
             return Err(self.github_reject(
                 now, event, session_id, action, "session_closed",
                 "session is closed; declare a new session", None, serde_json::json!({}),
+            ));
+        }
+        if session.expired(now) {
+            return Err(self.github_reject(
+                now, event, session_id, action, "session_expired",
+                "session expired; declare a new session", None, serde_json::json!({}),
             ));
         }
         Ok(session)
@@ -1526,39 +1790,24 @@ impl Inner {
         );
     }
 
-    /// Burn the token (audit first, fail-closed). After this point an
-    /// API failure leaves the token burned.
+    /// Burn the token atomically with its audit row. After this point
+    /// an API failure leaves the token burned. If another process
+    /// burned it first, refuse instead of executing twice.
     fn burn_token(
         &mut self,
         now: i64,
         record: &TokenRecord,
         paths: &[String],
     ) -> Result<(), serde_json::Value> {
-        if self
-            .audit(
-                now, Some(&record.session_id), "token_consume", Some(&record.action),
-                "CONSUMED", "consumed by GitHub write proxy", Some(&record.id),
-                &serde_json::json!({"paths": paths, "base_sha": record.base_sha}),
-            )
-            .is_err()
-        {
-            return Err(Self::audit_unavailable());
+        match self.burn_token_tx(now, record, paths, "consumed by GitHub write proxy") {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(serde_json::json!({
+                "verdict": "REJECTED", "code": "token_reused",
+                "reason": "token has already been consumed",
+                "token_burned": false,
+            })),
+            Err(_) => Err(Self::audit_unavailable()),
         }
-        let token_hash = self
-            .tokens
-            .iter()
-            .find(|(_, t)| t.id == record.id)
-            .map(|(h, _)| h.clone());
-        if let Some(h) = token_hash {
-            if let Some(t) = self.tokens.get_mut(&h) {
-                t.used = true;
-            }
-        }
-        let _ = self.db.execute(
-            "UPDATE tokens SET used_at = ?1 WHERE id = ?2",
-            params![now, record.id],
-        );
-        Ok(())
     }
 
     /// Record a finished proxy execution. The API write already
@@ -2181,7 +2430,7 @@ impl Gateway {
 
     fn exec_session_close(&self, p: SessionCloseParams, now: i64) -> serde_json::Value {
         let event = "session_close";
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
         let session = match inner.session_gate(now, event, &p.session_id, "session_close") {
             Ok(s) => s,
             Err(v) => return v,
@@ -2209,42 +2458,50 @@ impl Gateway {
                 None, serde_json::json!({"evidence": inherited}),
             );
         }
-        for r in &p.evidence_refs {
-            if inner
-                .db
-                .execute(
+        // Evidence rows, audit row, and the CLOSED transition commit
+        // together; the conditional UPDATE keeps a concurrent close
+        // from double-recording.
+        let closed = (|| -> Result<bool, String> {
+            inner.tx_begin()?;
+            let changed = inner.db.execute(
+                "UPDATE sessions SET state = 'CLOSED', closed_at = ?1, updated_at = ?1
+                 WHERE id = ?2 AND state = 'CONFIRMED'",
+                params![now, p.session_id],
+            ).map_err(|e| e.to_string())?;
+            if changed == 0 {
+                inner.tx_rollback();
+                return Ok(false);
+            }
+            for r in &p.evidence_refs {
+                inner.db.execute(
                     "INSERT INTO evidence (session_id, sha, kind, ref, created_at)
                      VALUES (?1, ?2, 'session_close', ?3, ?4)",
                     params![p.session_id, session.base_sha, r, now],
-                )
-                .is_err()
-            {
-                return Inner::audit_unavailable();
+                ).map_err(|e| e.to_string())?;
             }
-        }
-        if inner
-            .audit(
+            inner.audit(
                 now, Some(&p.session_id), event, Some("session_close"), "CLOSED", "", None,
                 &serde_json::json!({
                     "summary_hash": sha256_hex(p.summary.as_bytes()),
                     "evidence_refs": p.evidence_refs, "evidence_sha": p.evidence_sha,
                 }),
-            )
-            .is_err()
-        {
-            let _ = inner.db.execute(
-                "DELETE FROM evidence WHERE session_id = ?1 AND kind = 'session_close' AND created_at = ?2",
-                params![p.session_id, now],
-            );
-            return Inner::audit_unavailable();
+            )?;
+            inner.tx_commit()?;
+            Ok(true)
+        })();
+        match closed {
+            Ok(true) => {}
+            Ok(false) => {
+                return inner.github_reject(
+                    now, event, &p.session_id, "session_close", "session_closed",
+                    "session is closed; declare a new session", None, serde_json::json!({}),
+                );
+            }
+            Err(_) => {
+                inner.tx_rollback();
+                return Inner::audit_unavailable();
+            }
         }
-        if let Some(s) = inner.sessions.get_mut(&p.session_id) {
-            s.closed = true;
-        }
-        let _ = inner.db.execute(
-            "UPDATE sessions SET state = 'CLOSED' WHERE id = ?1",
-            params![p.session_id],
-        );
         serde_json::json!({
             "verdict": "CLOSED",
             "session_id": p.session_id,
@@ -3364,6 +3621,173 @@ mod tests {
         assert!(reqs.iter().any(|(m, p, _, _)| m == "PATCH" && p.ends_with("/issues/42")));
         assert_eq!(audit_count(&g, "github_issue_close", "EXECUTED"), 1);
         let _ = std::fs::remove_file(&db);
+    }
+
+
+    // ---- Persistence across gateway process restarts (Codex spawns a
+    // fresh process per turn; sessions/tokens must survive in SQLite) ----
+
+    #[test]
+    fn session_and_token_survive_restart() {
+        let db = temp_db();
+        let id = {
+            let g = Gateway::open(&db).unwrap();
+            declare(&g)
+        };
+        // New process: confirm the session declared by the old one.
+        let token = {
+            let g = Gateway::open(&db).unwrap();
+            let v = g.confirm(
+                InstructionConfirmParams {
+                    session_id: id.clone(),
+                    restated_constraints: "승인 없는 폐기 금지, 증거는 SHA에 묶는다".into(),
+                },
+                NOW,
+            );
+            assert_eq!(v["verdict"], "CONFIRMED", "{v}");
+            let v = request(&g, &id, "commit", vec!["src/main.rs"]);
+            assert_eq!(v["verdict"], "ISSUED", "{v}");
+            v["token"].as_str().unwrap().to_string()
+        };
+        // Another new process: consume, then reuse must be refused.
+        let g = Gateway::open(&db).unwrap();
+        let v = consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW);
+        assert_eq!(v["verdict"], "CONSUMED", "{v}");
+        let v = consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW);
+        assert_eq!(v["code"], "token_reused", "{v}");
+        // Session ids never collide after restart.
+        let id2 = declare(&g);
+        assert_ne!(id, id2);
+        let status = g.status();
+        assert_eq!(status["sessions_declared"], 2, "{status}");
+        assert_eq!(status["sessions_confirmed"], 1, "{status}");
+        assert_eq!(status["tokens_issued"], 1, "{status}");
+        assert_eq!(status["tokens_used"], 1, "{status}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn expired_token_and_session_refused_after_restart() {
+        let db = temp_db();
+        let (id, token) = {
+            let g = Gateway::open(&db).unwrap();
+            let id = confirmed(&g);
+            let v = g.request_token(
+                TokenRequestParams {
+                    session_id: id.clone(),
+                    action: "commit".into(),
+                    paths: vec!["src/main.rs".into()],
+                    reason: "test".into(),
+                    base_sha: SHA.into(),
+                    ttl_seconds: Some(1),
+                    ..Default::default()
+                },
+                NOW,
+            );
+            assert_eq!(v["verdict"], "ISSUED", "{v}");
+            (id, v["token"].as_str().unwrap().to_string())
+        };
+        let g = Gateway::open(&db).unwrap();
+        let v = consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW + 2);
+        assert_eq!(v["code"], "token_expired", "{v}");
+        // Session itself expires after SESSION_TTL_SECONDS.
+        let v = g.request_token(
+            TokenRequestParams {
+                session_id: id.clone(),
+                action: "commit".into(),
+                paths: vec!["src/main.rs".into()],
+                reason: "test".into(),
+                base_sha: SHA.into(),
+                ..Default::default()
+            },
+            NOW + SESSION_TTL_SECONDS + 1,
+        );
+        assert_eq!(v["code"], "session_expired", "{v}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn concurrent_processes_cannot_both_spend_one_token() {
+        let db = temp_db();
+        let (id, token) = {
+            let g = Gateway::open(&db).unwrap();
+            let id = confirmed(&g);
+            let v = request(&g, &id, "commit", vec!["src/main.rs"]);
+            (id, v["token"].as_str().unwrap().to_string())
+        };
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let (db, id, token) = (db.clone(), id.clone(), token.clone());
+            handles.push(std::thread::spawn(move || {
+                let g = Gateway::open(&db).unwrap();
+                consume(&g, &id, &token, "commit", vec!["src/main.rs"], SHA, NOW)
+            }));
+        }
+        let verdicts: Vec<String> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap()["verdict"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(verdicts.iter().filter(|v| *v == "CONSUMED").count(), 1, "{verdicts:?}");
+        assert_eq!(verdicts.iter().filter(|v| *v == "REJECTED").count(), 1, "{verdicts:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn migration_keeps_existing_db_and_seeds_id_counters() {
+        // Old-schema DB (pre-persistence columns) with one live session
+        // and audit rows, like the user's existing ai-gateway.db.
+        let db = temp_db();
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, goal TEXT, scope_paths TEXT,
+                    forbidden TEXT, base_sha TEXT, state TEXT, created_at INTEGER);
+                 CREATE TABLE tokens (id TEXT PRIMARY KEY, session_id TEXT, action TEXT,
+                    paths TEXT, base_sha TEXT, token_hash TEXT, expires_at INTEGER,
+                    used_at INTEGER, created_at INTEGER);
+                 CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at INTEGER, session_id TEXT, event TEXT, action TEXT,
+                    verdict TEXT, reason TEXT, token_id TEXT, detail_json TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions VALUES ('sess-1', 'old goal', '[\"src\"]', '[]', ?1, 'DECLARED', ?2)",
+                params![SHA, NOW],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO audit_log (created_at, session_id, event, verdict)
+                 VALUES (?1, 'sess-1', 'session_declare', 'DECLARED')",
+                params![NOW],
+            )
+            .unwrap();
+        }
+        let g = Gateway::open(&db).unwrap();
+        // The pre-existing session is confirmable after migration...
+        let v = g.confirm(
+            InstructionConfirmParams {
+                session_id: "sess-1".into(),
+                restated_constraints: "승인 없는 폐기 금지, 증거는 SHA에 묶는다".into(),
+            },
+            NOW,
+        );
+        assert_eq!(v["verdict"], "CONFIRMED", "{v}");
+        // ...new ids continue past it instead of colliding...
+        assert_eq!(declare(&g), "sess-2");
+        // ...and old audit rows survive.
+        assert!(g.status()["audit_events"].as_i64().unwrap() >= 3);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn empty_github_token_counts_as_missing() {
+        assert_eq!(GithubConfig::token_from_value(None), None);
+        assert_eq!(GithubConfig::token_from_value(Some(String::new())), None);
+        assert_eq!(GithubConfig::token_from_value(Some("  ".into())), None);
+        assert_eq!(
+            GithubConfig::token_from_value(Some(" abc ".into())),
+            Some("abc".to_string())
+        );
     }
 
     #[test]

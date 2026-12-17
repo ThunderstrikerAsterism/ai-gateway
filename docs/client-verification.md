@@ -1,7 +1,9 @@
-# 실클라이언트 연결 검증 (Muse Code / Claude Code)
+# 실클라이언트 연결 검증 (Muse Code / Claude Code / Codex)
 
-이 문서는 ai-gateway MCP 서버를 실제 클라이언트(Muse Code, Claude Code)에
-붙여 검증하는 절차다. **아직 검증 완료가 아니다(NOT_VERIFIED).** 자체
+이 문서는 ai-gateway MCP 서버를 실제 클라이언트(Muse Code, Claude Code,
+Codex)에 붙여 검증하는 절차다. **아직 검증 완료가 아니다(NOT_VERIFIED).**
+2026-12-17 Codex 실측에서 연결·선언은 됐지만 세션 유지가 실패했고(6절 기록),
+그 원인을 고친 뒤 재검증이 아직 안 됐다. 자체
 JSON-RPC 스모크와 목 GitHub 서버 테스트는 통과했지만, 실제 클라이언트
 연결은 이 문서의 체크리스트를 사용자 PC에서 실행하고 결과 표를 채워야
 검증된 것으로 친다. 증거는 그때의 커밋 SHA에 묶어 기록한다. 이전 커밋의
@@ -31,7 +33,7 @@ git rev-parse HEAD   # 검증 증거에 묶을 기준 커밋 SHA. 기록해 둔�
 - GitHub 쓰기 대행까지 검증할 때만 토큰이 필요하다. 토큰은 게이트
   프로세스의 환경변수 `AI_GATEWAY_GITHUB_TOKEN`으로만 넣는다.
   **실제 토큰 값을 설정 파일·문서·채팅에 쓰지 않는다.** 설정 파일에는
-  `${AI_GATEWAY_GITHUB_TOKEN}` 참조만 적고, 값은 클라이언트를 실행하는
+  `${AI_GATEWAY_GITHUB_TOKEN:-}` 참조만 적고, 값은 클라이언트를 실행하는
   터미널 환경에만 둔다. 토큰이 없어도 연결·선언·토큰·사전 검사 검증은
   전부 가능하다(쓰기 대행 도구만 `github_token_missing`으로 거부된다).
 
@@ -65,15 +67,17 @@ muse mcp add ai-gateway -- C:\path\to\ai-gateway\target\release\ai-gateway.exe
       "cwd": "C:/path/to/ai-gateway",
       "env": {
         "AI_GATEWAY_DB": "C:/path/to/ai-gateway/ai-gateway.db",
-        "AI_GATEWAY_GITHUB_TOKEN": "${AI_GATEWAY_GITHUB_TOKEN}"
+        "AI_GATEWAY_GITHUB_TOKEN": "${AI_GATEWAY_GITHUB_TOKEN:-}"
       }
     }
   }
 }
 ```
 
-- `env` 값의 `${VAR}`는 클라이언트 실행 환경에서 치환된다. 토큰 실제
-  값을 이 파일에 적지 않는다.
+- `env` 값의 `${VAR:-}`는 클라이언트 실행 환경에서 치환된다. `:-`가
+  없으면 변수가 없을 때 설정 오류가 되어 그 세션의 MCP 전체가 꺼질 수
+  있다. `:-`를 붙이면 없을 때 빈 값이 되고, 게이트는 빈 토큰을 없음으로
+  취급해 쓰기 대행만 거부한다. 토큰 실제 값을 이 파일에 적지 않는다.
 - 토큰을 쓰지 않을 거면 `AI_GATEWAY_GITHUB_TOKEN` 줄은 빼도 된다.
 
 등록 후 **새 세션**을 열고 `/mcp`로 서버와 도구 목록을 확인한다.
@@ -86,12 +90,25 @@ claude mcp add ai-gateway -s user --env AI_GATEWAY_DB=C:\path\to\ai-gateway\ai-g
 
 - `-s user`는 모든 프로젝트에서 쓰겠다는 뜻이다. 환경변수는
   `--env KEY=VALUE`로 넣고, `--` 뒤가 서버 실행 명령이다.
-- 토큰까지 넘기려면 `--env AI_GATEWAY_GITHUB_TOKEN=${AI_GATEWAY_GITHUB_TOKEN}`
+- 토큰까지 넘기려면 `--env AI_GATEWAY_GITHUB_TOKEN=${AI_GATEWAY_GITHUB_TOKEN:-}`
   처럼 참조로 넣는다. 실제 값을 명령줄에 적으면 셸 기록에 남을 수 있으니
   피한다.
 - 예시 명령 모음: [`examples/claude-code-add.txt`](../examples/claude-code-add.txt)
 
 등록 후 새 세션을 열고 `/mcp`로 확인한다.
+
+## 3.5 Codex에 등록
+
+```powershell
+codex mcp add ai-gateway -- C:\path\to\ai-gateway\target\release\ai-gateway.exe
+codex mcp list
+```
+
+설정은 `~/.codex/config.toml`에 기록된다. 등록 후 새 세션에서 `/mcp`로
+확인한다. 주의: **Codex는 턴마다 게이트웨이 프로세스를 새로 띄운다**
+(2026-12-17 실측). 그래서 세션·토큰 상태는 SQLite DB에 영속화돼 있어야
+턴을 넘어 이어진다. 0.3.1부터 그렇게 동작한다. 같은 DB를 보도록
+`AI_GATEWAY_DB` 절대 경로를 설정에 넣는 것을 권장한다.
 
 ## 4. 검증 체크리스트
 
@@ -224,7 +241,7 @@ sqlite3 C:\path\to\ai-gateway\ai-gateway.db "SELECT id, event, action, verdict, 
 | 서버 시작 실패 | 바이너리 경로가 맞는지, `cargo build --release`가 끝났는지 확인. 단독 실행하면 stdio 입력을 기다리며 멈춰 있는 게 정상이다 |
 | DB 오류로 기동 거부 | `AI_GATEWAY_DB` 경로의 폴더가 존재하고 쓰기 가능한지 확인. 게이트는 감사 DB를 못 열면 fail-closed로 기동하지 않는다 |
 | 도구가 안 보임 | 등록 후 새 세션을 열었는지 확인. 설정 파일 JSON 문법과 `mcpServers` 키 이름 확인. `/mcp`에서 서버 상태 확인 |
-| `unknown session_id` | 게이트가 재시작하면 살아 있는 세션은 무효가 된다. session_declare부터 다시 한다 |
+| `unknown session_id` | 세션은 DB에 영속화되므로(0.3.1+) 프로세스 재시작만으로는 사라지지 않는다. 클라이언트마다 다른 DB를 보고 있지 않은지(`AI_GATEWAY_DB` 절대 경로), 세션이 24시간을 넘겨 만료되지 않았는지 확인한다 |
 | 확인/발급 순서가 뒤집힘 | 한 프롬프트에 여러 호출을 몰아넣지 말고 한 번에 하나씩 응답을 기다린다 |
 | `approval_required`에서 진행 안 됨 | 승인 CLI가 서버와 같은 DB(`--db` 경로)를 보는지 확인. 승인 후 600초 안에 재요청했는지 확인 |
 | `github_token_missing` | 쓰기 대행 검증 시에만 해당. 토큰 환경변수가 클라이언트 실행 환경에 있는지 확인. 설정 파일에 실제 값을 적지 않는다 |
@@ -255,3 +272,24 @@ sqlite3 C:\path\to\ai-gateway\ai-gateway.db "SELECT id, event, action, verdict, 
 전부 PASS면 설계 노트와 README의 NOT_VERIFIED 표기를 그 SHA 기준으로
 갱신한다. 하나라도 FAIL이면 실패 단계와 응답을 그대로 기록하고
 NOT_VERIFIED를 유지한다.
+
+## 7. 실측 기록
+
+### 2026-12-17 Codex (기준 커밋 `5ad3783a5445099d0f89ffc41087308dbeea4e4d`)
+
+사용자 PC, Codex CLI 0.172.0, 게이트 0.3.0. Muse Code는 Model API
+결제수단이 없어 세션을 열지 못해 검증 클라이언트를 Codex로 바꿨다.
+
+| 클라이언트 | 버전 | 단계 | 결과 | 증거 |
+|---|---|---|---|---|
+| Codex | 0.172.0 | 4.1 도구 목록 | PASS | `/mcp`에서 `ai-gateway: connected (9 tools)` |
+| Codex | 0.172.0 | 4.2 gateway_status | PASS | version 0.3.0, milestone M3, credential_configured false |
+| Codex | 0.172.0 | 4.3 선언 | PASS | `sess-1` DECLARED, 핵심 제약 5개 반환 |
+| Codex | 0.172.0 | 4.3 확인→발급 (다음 턴) | FAIL | instruction_confirm이 `unknown session_id`로 REJECTED. 이어진 gateway_status에서 sessions_declared 0, sessions_confirmed 0, audit_events 3 |
+| Codex | 0.172.0 | 4.4~4.6 | 미실행 | 세션 유지 실패로 중단 |
+
+원인: Codex는 턴마다 게이트웨이 프로세스를 새로 띄우는데, 당시
+세션·토큰이 메모리 상태라 사라졌다. 감사 로그(DB)는 유지됐다.
+수정: 0.3.1에서 세션·토큰을 SQLite에 영속화했다(토큰은 해시만).
+**수정 후 재검증은 아직 안 됐으므로 이 표의 FAIL은 그대로 두고,
+재검증 결과를 새 기준 SHA로 별도 기록한다.**

@@ -1,12 +1,13 @@
 # Claude Code에 ai-gateway 등록 (Windows PowerShell 예시)
 # 경로는 각자 PC 경로로 바꾼다. 토큰 실제 값을 명령줄에 적지 않는다.
 # 토큰이 필요하면 클라이언트 실행 환경에 AI_GATEWAY_GITHUB_TOKEN을 먼저 넣고
-# 아래처럼 ${...} 참조로 넘긴다.
+# 아래처럼 ${...:-} 참조로 넘긴다. :-가 없으면 변수가 없을 때
+# 클라이언트 설정 오류로 MCP 전체가 꺼질 수 있다.
 
 claude mcp add ai-gateway -s user --env AI_GATEWAY_DB=C:\path\to\ai-gateway\ai-gateway.db -- C:\path\to\ai-gateway\target\release\ai-gateway.exe
 
 # GitHub 쓰기 대행까지 쓸 때 (토큰은 환경변수 참조로만):
-# claude mcp add ai-gateway -s user --env AI_GATEWAY_DB=C:\path\to\ai-gateway\ai-gateway.db --env AI_GATEWAY_GITHUB_TOKEN=${AI_GATEWAY_GITHUB_TOKEN} -- C:\path\to\ai-gateway\target\release\ai-gateway.exe
+# claude mcp add ai-gateway -s user --env AI_GATEWAY_DB=C:\path\to\ai-gateway\ai-gateway.db --env AI_GATEWAY_GITHUB_TOKEN=${AI_GATEWAY_GITHUB_TOKEN:-} -- C:\path\to\ai-gateway\target\release\ai-gateway.exe
 
 # 등록 후 새 세션을 열고 /mcp 로 도구 목록을 확인한다.
 # 검증 절차: docs/client-verification.md
