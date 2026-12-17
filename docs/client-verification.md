@@ -1,0 +1,257 @@
+# 실클라이언트 연결 검증 (Muse Code / Claude Code)
+
+이 문서는 ai-gateway MCP 서버를 실제 클라이언트(Muse Code, Claude Code)에
+붙여 검증하는 절차다. **아직 검증 완료가 아니다(NOT_VERIFIED).** 자체
+JSON-RPC 스모크와 목 GitHub 서버 테스트는 통과했지만, 실제 클라이언트
+연결은 이 문서의 체크리스트를 사용자 PC에서 실행하고 결과 표를 채워야
+검증된 것으로 친다. 증거는 그때의 커밋 SHA에 묶어 기록한다. 이전 커밋의
+결과를 최신 상태로 승계하지 않는다.
+
+설정 방식 출처:
+
+- Muse Code MCP 서버 설정: <https://meta-models.github.io/muse-code-sdk/1.4/guides/extend/mcp-servers/>
+- Claude Code MCP 연결: <https://code.claude.com/docs/en/mcp-quickstart>
+
+## 1. 사전 준비
+
+```powershell
+git clone https://github.com/ThunderstrikerAsterism/ai-gateway.git
+cd ai-gateway
+rustc --version
+cargo --version
+cargo build --release
+git rev-parse HEAD   # 검증 증거에 묶을 기준 커밋 SHA. 기록해 둔다
+```
+
+- 바이너리 경로: Windows는 `target\release\ai-gateway.exe`,
+  macOS/Linux는 `target/release/ai-gateway`.
+- 감사 DB 경로를 정해 둔다. 예: 저장소 폴더의 `ai-gateway.db`.
+  클라이언트가 서버를 어떤 작업 디렉터리에서 띄우든 같은 DB를 보도록
+  **절대 경로**로 지정하는 것을 권장한다. 승인 CLI도 같은 DB를 봐야 한다.
+- GitHub 쓰기 대행까지 검증할 때만 토큰이 필요하다. 토큰은 게이트
+  프로세스의 환경변수 `AI_GATEWAY_GITHUB_TOKEN`으로만 넣는다.
+  **실제 토큰 값을 설정 파일·문서·채팅에 쓰지 않는다.** 설정 파일에는
+  `${AI_GATEWAY_GITHUB_TOKEN}` 참조만 적고, 값은 클라이언트를 실행하는
+  터미널 환경에만 둔다. 토큰이 없어도 연결·선언·토큰·사전 검사 검증은
+  전부 가능하다(쓰기 대행 도구만 `github_token_missing`으로 거부된다).
+
+아래 예시의 경로는 각자 PC 경로로 바꾼다. Windows 경로는 JSON에서
+역슬래시를 이스케이프(`\\`)하거나 슬래시(`/`)로 써도 된다.
+
+## 2. Muse Code에 등록
+
+### 방법 A: 명령으로 추가
+
+```powershell
+muse mcp add ai-gateway -- C:\path\to\ai-gateway\target\release\ai-gateway.exe
+```
+
+기본은 사용자 설정 `~/.config/muse/settings.json`의 `mcpServers`에
+기록된다. 저장소 루트 `.mcp.json`에 넣으려면 `--project`를 붙인다.
+환경변수까지 명령으로 넣을 수 없으면 방법 B로 직접 편집한다.
+
+### 방법 B: settings.json 직접 편집
+
+`~/.config/muse/settings.json`의 `mcpServers`에 아래 항목을 추가한다.
+기존 설정과 다른 서버 항목은 지우지 않는다. 예시 파일:
+[`examples/muse-settings.example.json`](../examples/muse-settings.example.json)
+
+```json
+{
+  "mcpServers": {
+    "ai-gateway": {
+      "command": "C:/path/to/ai-gateway/target/release/ai-gateway.exe",
+      "args": [],
+      "cwd": "C:/path/to/ai-gateway",
+      "env": {
+        "AI_GATEWAY_DB": "C:/path/to/ai-gateway/ai-gateway.db",
+        "AI_GATEWAY_GITHUB_TOKEN": "${AI_GATEWAY_GITHUB_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+- `env` 값의 `${VAR}`는 클라이언트 실행 환경에서 치환된다. 토큰 실제
+  값을 이 파일에 적지 않는다.
+- 토큰을 쓰지 않을 거면 `AI_GATEWAY_GITHUB_TOKEN` 줄은 빼도 된다.
+
+등록 후 **새 세션**을 열고 `/mcp`로 서버와 도구 목록을 확인한다.
+
+## 3. Claude Code에 등록
+
+```powershell
+claude mcp add ai-gateway -s user --env AI_GATEWAY_DB=C:\path\to\ai-gateway\ai-gateway.db -- C:\path\to\ai-gateway\target\release\ai-gateway.exe
+```
+
+- `-s user`는 모든 프로젝트에서 쓰겠다는 뜻이다. 환경변수는
+  `--env KEY=VALUE`로 넣고, `--` 뒤가 서버 실행 명령이다.
+- 토큰까지 넘기려면 `--env AI_GATEWAY_GITHUB_TOKEN=${AI_GATEWAY_GITHUB_TOKEN}`
+  처럼 참조로 넣는다. 실제 값을 명령줄에 적으면 셸 기록에 남을 수 있으니
+  피한다.
+- 예시 명령 모음: [`examples/claude-code-add.txt`](../examples/claude-code-add.txt)
+
+등록 후 새 세션을 열고 `/mcp`로 확인한다.
+
+## 4. 검증 체크리스트
+
+각 단계를 Muse Code와 Claude Code에서 각각 한 번씩 수행한다.
+프롬프트는 그대로 붙여넣고, `<BASE_SHA>`는 1절에서 기록한
+`git rev-parse HEAD` 값으로 바꾼다. 호출은 한 번에 하나씩, 응답을
+기다린 뒤 다음 단계로 간다(병렬 호출하면 순서가 뒤집힐 수 있다).
+
+### 4.1 도구 목록 확인
+
+세션에서 `/mcp`를 실행한다.
+
+기대 결과: `ai-gateway` 서버가 연결됨으로 보이고 도구 9개가 보인다.
+
+`gateway_status`, `session_declare`, `instruction_confirm`,
+`token_request`, `token_consume`, `github_commit`,
+`github_issue_comment`, `github_issue_close`, `session_close`
+
+승인·규칙 변경 도구(`approve`, `rule-edit`)는 **보이면 안 된다**.
+그건 로컬 CLI 전용이다.
+
+### 4.2 상태 조회
+
+프롬프트:
+
+> ai-gateway의 gateway_status 도구를 호출해서 결과를 그대로 보여줘.
+
+기대 결과: `"gateway": "ai-gateway"`, 버전, 마일스톤 `M3`, 도구 목록,
+`audit_db` 경로, `audit_events` 수가 돌아온다.
+`github_write_proxy.credential_configured`는 토큰 설정 여부에 따라
+true/false다.
+
+### 4.3 세션 선언 → 지침 확인 → 정상 토큰 발급
+
+프롬프트 1:
+
+> ai-gateway session_declare를 호출해줘. goal은 "실클라이언트 연결 검증",
+> scope_paths는 ["docs"], forbidden은 [".github"],
+> base_sha는 "<BASE_SHA>"야. 반환된 session_id와 core_constraints를 보여줘.
+
+기대 결과: `"verdict": "DECLARED"`, `session_id`(예: `sess-1`),
+핵심 제약 5개가 돌아온다.
+
+프롬프트 2:
+
+> 방금 session_id로 instruction_confirm을 호출해줘.
+> restated_constraints에는 핵심 제약을 네 말로 되풀이해서 넣어줘.
+> 승인 규칙과 증거/SHA 규칙이 반드시 포함돼야 해.
+
+기대 결과: `"verdict": "CONFIRMED"`. 승인·증거 규칙이 빠지면
+`REJECTED`가 돌아오니, 그 경우 문장을 고쳐 다시 시도한다.
+
+프롬프트 3:
+
+> 그 session_id로 token_request를 호출해줘. action은 "commit",
+> paths는 ["docs/client-verification.md"], reason은 "검증 문서 갱신",
+> base_sha는 "<BASE_SHA>",
+> commit_message는 "docs: update client verification guide",
+> change_summary는 "검증 절차 문서 갱신"이야.
+
+기대 결과: `"verdict": "ISSUED"`와 토큰 값이 돌아온다. 토큰 값은
+결과 표나 채팅 기록에 남기지 않는다(발급 여부만 기록).
+
+### 4.4 금지 용어 포함 커밋 토큰 거부
+
+프롬프트:
+
+> 같은 session_id로 token_request를 다시 호출해줘. action은 "commit",
+> paths는 ["docs/client-verification.md"], reason은 "금지 용어 검사 확인",
+> base_sha는 "<BASE_SHA>",
+> commit_message는 "docs: 반도허브 공장 운임 표기"야.
+
+기대 결과: `"verdict": "REJECTED"`, `"code": "forbidden_term"`.
+토큰은 발급되지 않는다.
+
+### 4.5 삭제 포함 요청: 승인 전 거부 → CLI 승인 → 재요청 발급
+
+프롬프트 1:
+
+> 같은 session_id로 token_request를 호출해줘. action은 "commit",
+> paths는 ["docs/client-verification.md"], reason은 "삭제 승인 흐름 확인",
+> base_sha는 "<BASE_SHA>", includes_deletion은 true,
+> deleted_paths는 ["docs/old-guide.md"],
+> commit_message는 "docs: remove old guide"야.
+
+기대 결과: `"verdict": "REJECTED"`, `"code": "approval_required"`,
+그리고 `approval_id`와 `approve_command`가 돌아온다.
+
+그다음 **클라이언트 밖 터미널**에서 사용자가 직접 승인한다.
+서버가 떠 있는 동안에도 같은 DB로 CLI를 쓸 수 있다(WAL).
+
+```powershell
+cd C:\path\to\ai-gateway
+.\target\release\ai-gateway.exe approvals --db C:\path\to\ai-gateway\ai-gateway.db
+.\target\release\ai-gateway.exe approve <approval_id> --db C:\path\to\ai-gateway\ai-gateway.db
+```
+
+프롬프트 2:
+
+> 방금 요청과 똑같은 값으로 token_request를 다시 호출하되,
+> approval_id에 "<approval_id>"를 넣어줘.
+
+기대 결과: `"verdict": "ISSUED"`. 승인은 그 요청 하나에만 묶인
+1회용이고 승인 후 600초 안에 써야 한다. 같은 approval_id로 또
+요청하면 거부된다.
+
+### 4.6 감사 로그 확인
+
+프롬프트:
+
+> ai-gateway gateway_status를 다시 호출해서 audit_events 수와
+> approvals_pending을 보여줘.
+
+기대 결과: 4.2보다 `audit_events`가 늘었고, 승인 대기 수는 0이다.
+
+DB를 직접 보고 싶으면 sqlite3가 설치된 경우:
+
+```powershell
+sqlite3 C:\path\to\ai-gateway\ai-gateway.db "SELECT id, event, action, verdict, reason FROM audit_log ORDER BY id DESC LIMIT 20;"
+```
+
+기대 결과: `session_declare`/`instruction_confirm`/`token_request`의
+발급·거부, `user_approve` 승인 기록이 보인다. 토큰 원문이나 GitHub
+토큰 값은 어디에도 없어야 한다.
+
+## 5. 실패 시 점검표
+
+| 증상 | 점검 |
+|---|---|
+| 서버 시작 실패 | 바이너리 경로가 맞는지, `cargo build --release`가 끝났는지 확인. 단독 실행하면 stdio 입력을 기다리며 멈춰 있는 게 정상이다 |
+| DB 오류로 기동 거부 | `AI_GATEWAY_DB` 경로의 폴더가 존재하고 쓰기 가능한지 확인. 게이트는 감사 DB를 못 열면 fail-closed로 기동하지 않는다 |
+| 도구가 안 보임 | 등록 후 새 세션을 열었는지 확인. 설정 파일 JSON 문법과 `mcpServers` 키 이름 확인. `/mcp`에서 서버 상태 확인 |
+| `unknown session_id` | 게이트가 재시작하면 살아 있는 세션은 무효가 된다. session_declare부터 다시 한다 |
+| 확인/발급 순서가 뒤집힘 | 한 프롬프트에 여러 호출을 몰아넣지 말고 한 번에 하나씩 응답을 기다린다 |
+| `approval_required`에서 진행 안 됨 | 승인 CLI가 서버와 같은 DB(`--db` 경로)를 보는지 확인. 승인 후 600초 안에 재요청했는지 확인 |
+| `github_token_missing` | 쓰기 대행 검증 시에만 해당. 토큰 환경변수가 클라이언트 실행 환경에 있는지 확인. 설정 파일에 실제 값을 적지 않는다 |
+
+## 6. 검증 결과 기록 양식
+
+검증할 때마다 아래 표를 복사해 채운다. 증거는 그때의 커밋 SHA에
+묶는다. SHA가 다르면 이전 결과는 승계하지 않고 다시 검증한다.
+
+- 기준 커밋 SHA: `<git rev-parse HEAD>`
+- 날짜: YYYY-MM-DD
+
+| 클라이언트 | 버전 | 단계 | 결과 (PASS/FAIL) | 증거 (응답 verdict/code, 감사 로그 행 등) |
+|---|---|---|---|---|
+| Muse Code |  | 4.1 도구 목록 |  |  |
+| Muse Code |  | 4.2 gateway_status |  |  |
+| Muse Code |  | 4.3 선언→확인→발급 |  |  |
+| Muse Code |  | 4.4 금지 용어 거부 |  |  |
+| Muse Code |  | 4.5 삭제 승인 흐름 |  |  |
+| Muse Code |  | 4.6 감사 로그 |  |  |
+| Claude Code |  | 4.1 도구 목록 |  |  |
+| Claude Code |  | 4.2 gateway_status |  |  |
+| Claude Code |  | 4.3 선언→확인→발급 |  |  |
+| Claude Code |  | 4.4 금지 용어 거부 |  |  |
+| Claude Code |  | 4.5 삭제 승인 흐름 |  |  |
+| Claude Code |  | 4.6 감사 로그 |  |  |
+
+전부 PASS면 설계 노트와 README의 NOT_VERIFIED 표기를 그 SHA 기준으로
+갱신한다. 하나라도 FAIL이면 실패 단계와 응답을 그대로 기록하고
+NOT_VERIFIED를 유지한다.

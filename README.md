@@ -94,6 +94,11 @@ stdio JSON-RPC 스모크에서 선언 → 확인 → 토큰 → 목 서버 대�
 증거 없는 종결 거부 → 증거 있는 종결 → 세션 종료와 감사 로그 12행을 확인.
 Muse/Muse 실클라이언트 연결과 실제 별무리 작업 1건의 게이트 경유는
 아직 미검증(NOT_VERIFIED)이다. 실제 대행은 아래 자격증명 설정 후에만 가능하다.
+실클라이언트 연결 검증 절차와 체크리스트, 설정 예시는
+[docs/client-verification.md](docs/client-verification.md)에 있다
+(예시: [examples/muse-settings.example.json](examples/muse-settings.example.json),
+[examples/claude-code-add.txt](examples/claude-code-add.txt)).
+사용자 PC에서 체크리스트를 실행하고 결과 표를 채워야 검증된 것으로 친다.
 
 ## GitHub 자격증명 (M3, 사용자 설정)
 
@@ -136,7 +141,8 @@ cargo run
 ```
 
 stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. MCP 클라이언트 설정에
-이 바이너리를 stdio 서버로 등록해 붙인다.
+이 바이너리를 stdio 서버로 등록해 붙인다. Muse Code/Claude Code 등록
+명령과 설정 예시는 [docs/client-verification.md](docs/client-verification.md) 참고.
 
 ## 다음 (M4)
 
@@ -145,3 +151,4 @@ stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. 
 - 2주 실사용 측정: 거부 횟수·사유 분포, 우회 시도, 불편 지점 보고
 - 정책 전제 대조의 실제 저장소 스캔 연동, 지침 조각 해시 묶기
 - 실클라이언트(Muse/Muse) 연결 검증
+  (절차는 docs/client-verification.md에 준비됨, 실제 실행은 사용자 PC에서)

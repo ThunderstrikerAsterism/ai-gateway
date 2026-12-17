@@ -1,0 +1,13 @@
+{
+    "mcpServers": {
+        "ai-gateway": {
+            "args": [],
+            "command": "C:/path/to/ai-gateway/target/release/ai-gateway.exe",
+            "cwd": "C:/path/to/ai-gateway",
+            "env": {
+                "AI_GATEWAY_DB": "C:/path/to/ai-gateway/ai-gateway.db",
+                "AI_GATEWAY_GITHUB_TOKEN": "${AI_GATEWAY_GITHUB_TOKEN}"
+            }
+        }
+    }
+}
