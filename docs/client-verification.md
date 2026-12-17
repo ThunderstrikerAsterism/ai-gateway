@@ -405,3 +405,32 @@ Muse Code/Claude Code 연결과 실제 별무리 작업 1건의 게이트 경유
   고아 1건 검출, 인지 전 거부→인지 후 발급→인지 기억)까지만
   검증됐다. 사용자 PC 실클라이언트 재검증은 NOT_VERIFIED이며, 이전
   SHA의 PASS를 승계하지 않는다.
+
+### 0.6.0 정책 전제 실제 저장소 스캔 (2026-12-17 구현, 실클라이언트 재검증 NOT_VERIFIED)
+
+과거 이력 전수감사 제안 3순위. 사전 검사 4(정책 전제 대조)가
+호출자가 준 `existing_paths` 목록이 아니라 게이트의 git 트리 직접
+조회로 판정한다.
+
+- 조회 대상: 세션 선언 `github_owner/github_repo/github_branch` >
+  토큰 요청 `ci_owner/ci_repo/ci_branch` > 환경변수
+  `AI_GATEWAY_CI_REPO`·`AI_GATEWAY_CI_BRANCH`(기본 main). CI 조회와
+  같은 대상을 공유한다.
+- 판정: `policy_refs`의 각 경로가 실제 트리에 있어야 한다. 끝
+  슬래시(`egui-app/`, `docs/**`)는 디렉터리 참조이며 파일이 그
+  이름으로 있어도 만족하지 않는다. 슬래시 없는 참조는 파일·
+  디렉터리 모두 인정한다. 부모 디렉터리가 있어도 인용한 파일이
+  없으면 `policy_premise_mismatch`로 거부되고 없는 경로 목록이
+  응답에 실린다.
+- 조회 실패 정책: fail-closed이되 `policy_refs`를 인용한 요청에만
+  적용된다. 대상이 없거나 조회가 실패하거나 트리가 잘려 인용
+  경로를 확인할 수 없으면 `policy_premise_unavailable`로 거부된다.
+  정책 전제를 인용하지 않은 commit 토큰은 이 검사로 막히지 않는다.
+- 재검증 체크: (1) 없는 경로(예: `src/App.tsx`)를 `policy_refs`에
+  넣고 `existing_paths`에 있다고 신고해도
+  `policy_premise_mismatch`로 거부되는지, (2) 있는 파일과
+  디렉터리 참조(`AGENTS.md`, `src/`)는 통과하는지, (3)
+  `policy_refs` 없는 commit 토큰은 평소대로 발급되는지 확인한다.
+- 상태: 목 서버 단위 테스트 50개 통과까지만 검증됐다. 사용자 PC
+  실클라이언트 재검증은 NOT_VERIFIED이며, 이전 SHA의 PASS를
+  승계하지 않는다.

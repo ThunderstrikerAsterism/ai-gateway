@@ -1,6 +1,6 @@
 [package]
 name = "ai-gateway"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "AI orchestration gateway: MCP passage between user, AI, and GitHub (M3 GitHub write proxy)"
 

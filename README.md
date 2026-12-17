@@ -1,4 +1,4 @@
-# ai-gateway (M3, 0.5.0)
+# ai-gateway (M3, 0.6.0)
 
 AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9절
 (`ai-orchestration-design.md`, 저장소 밖 로컬 목표 폴더에 있음).
@@ -43,9 +43,9 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
 ## 사전 검사 5종 (M2, commit 토큰 발급 전)
 
 검사 입력은 `token_request`의 `commit_message` / `change_summary` / `paths` /
-`deleted_paths` / `renamed_paths` / `policy_refs` / `existing_paths` /
-`ci_failure_ack`다. `ci_consecutive_failures` / `ci_failure_step`는 이제
-판정에 쓰이지 않고 감사 맥락으로만 기록된다(아래 5번).
+`deleted_paths` / `renamed_paths` / `policy_refs` / `ci_failure_ack`다.
+`existing_paths`와 `ci_consecutive_failures` / `ci_failure_step`는 이제
+판정에 쓰이지 않고 감사 맥락으로만 기록된다(아래 4·5번).
 
 1. **금지 용어** (`forbidden_term`) — 커밋 텍스트를 rules 테이블의 금지 용어와 대조.
    기본값은 별무리 사례(반도허브, BANDO-HUB, BANDO HUB, 공장 운임, 출고 운임).
@@ -54,9 +54,23 @@ AI 오케스트레이션 게이트웨이. 설계 원본은 설계 노트 7절·9
    `deleted_paths`/`renamed_paths`가 있으면 사용자 승인 없이는 거부
 3. **증거 승계 문구** (`evidence_inheritance`) — 이전 커밋·다른 SHA의 PASS를
    현행으로 인용하는 문구 차단. 현 base SHA에 묶인 PASS는 통과
-4. **정책 전제 대조** (`policy_premise_mismatch`) — `policy_refs`가
-   `existing_paths`에 실제로 있는지 대조. 지금은 호출자가 준 목록 기준이며,
-   실제 저장소 스캔 연동은 후속이다
+4. **정책 전제 대조** (`policy_premise_mismatch`, 0.6.0부터 게이트가
+   직접 스캔) — 게이트가 GitHub git 트리(recursive)를 직접 조회해
+   `policy_refs`가 실제 저장소에 있는지 대조한다. 호출자가 준
+   `existing_paths`는 신뢰하지 않으며, 신고와 스캔이 다르면 스캔이
+   우선한다(있다고 신고한 경로가 없으면 거부, 없다고 신고해도 실제로
+   있으면 통과). 끝 슬래시(`egui-app/`, `docs/**`)는 디렉터리 참조로,
+   파일이 그 이름으로 있어도 만족하지 않는다. 슬래시 없는 참조는
+   파일·디렉터리 모두 인정한다. 부모 디렉터리가 있어도 인용한 파일이
+   없으면 불일치다(`docs/` 존재, `docs/guide.md` 부재). 조회 대상
+   우선순위는 5번과 같다(세션 선언 > 토큰 요청 `ci_owner/ci_repo` >
+   `AI_GATEWAY_CI_REPO`). 조회 실패 정책은 fail-closed이되 범위를
+   한정한다: `policy_refs`를 인용한 요청만, 대상이 없거나 조회가
+   실패하거나 트리가 잘려(truncated) 인용 경로를 확인할 수 없으면
+   `policy_premise_unavailable`로 거부한다. 정책 전제를 인용하지 않은
+   일반 커밋은 이 검사로 막히지 않는다. 근거: 확인할 수 없는 전제를
+   통과시키면 폐기된 트리를 전제로 한 의무가 몇 주씩 살아남고, 해소
+   비용은 저장소 선언·환경변수 설정·재시도로 싸다
 5. **연속 CI 실패 확인** (`ci_failure_unacknowledged`, 0.4.0부터 게이트가
    직접 조회) — 게이트가 GitHub Actions 실행 이력을 직접 조회해 워크플로별
    연속 실패를 판정한다. 호출자가 실패 횟수를 누락하거나 0으로 신고해도
@@ -161,7 +175,7 @@ stdout이 모두 TTY가 아니면 거부하고, 대화형이어도 승인 대상
   승인 소진과 토큰 소진은 조건부 UPDATE 트랜잭션이라, 같은 DB를 보는
   게이트 프로세스가 여럿이어도 토큰 1회 사용이 깨지지 않는다
 
-검증: `cargo build` 경고 0, `cargo test` 44개 통과(M1/M2/M3 케이스 +
+검증: `cargo build` 경고 0, `cargo test` 50개 통과(M1/M2/M3 케이스 +
 재시작 후 세션·토큰 유지, 만료 거부, 동시 프로세스 토큰 1회 사용,
 구 스키마 DB 마이그레이션, 빈 GitHub 토큰=없음 취급, 비대화형
 approve/rule-edit 거부, 확인 문구 불일치 시 미승인, 0.4.0 CI 자동 조회:
@@ -170,9 +184,14 @@ approve/rule-edit 거부, 확인 문구 불일치 시 미승인, 0.4.0 CI 자동
 없음 시 `ci_status_unavailable` fail-closed, 세션 대상이 토큰 요청
 대상을 이김, 0.5.0 고아 검사 감사: 참조된 검사 옆 고아 검출, glob·
 러너 자동 발견 도달, 디렉터리 인자 possibly_reached, 고아 인지
-게이트와 인지 기억, 조회 실패 시 warn-only 발급, 세션 대상 우선).
+게이트와 인지 기억, 조회 실패 시 warn-only 발급, 세션 대상 우선,
+0.6.0 정책 전제 스캔: 호출자가 있다고 신고해도 실제 트리에 없으면
+거부, 파일·디렉터리 참조 통과, 디렉터리/파일 참조 구분, 조회 실패
+시 인용 요청만 fail-closed, 대상 없음·잘린 트리 시
+`policy_premise_unavailable`, 세션 대상 우선).
 목 GitHub 서버 기반이다. 실클라이언트에서 0.4.0 CI 조회와 0.5.0
-고아 검사 감사가 동작하는지는 아직 NOT_VERIFIED다.
+고아 검사 감사, 0.6.0 정책 전제 스캔이 동작하는지는 아직
+NOT_VERIFIED다.
 실클라이언트: 2026-12-17 Codex 0.172.0 재검증(기준 `83ac982`, 0.3.1)에서
 연결 9도구, 선언(sess-2), 다음 턴 확인 CONFIRMED·정상 발급 ISSUED,
 금지 용어 거부, 삭제 승인 전 거부→승인 후 발급까지 PASS였고 턴 간
@@ -232,14 +251,16 @@ stdio MCP 서버라 단독 실행하면 클라이언트 입력을 기다린다. 
 - 실제 별무리 작업 1건을 게이트 경유로 완료해 수용 기준 검증
   (사용자 PC에 토큰 설정 후)
 - 2주 실사용 측정: 거부 횟수·사유 분포, 우회 시도, 불편 지점 보고
-- 정책 전제 대조의 실제 저장소 스캔 연동, 지침 조각 해시 묶기
+- 지침 조각 해시 묶기
 - 0.3.2 승인 채널 수정 실클라이언트 재검증 (비대화형 거부 + 대화형
   승인 확인), 0.4.0 CI 자동 조회 실클라이언트 재검증(세션에
   github_owner/github_repo 선언 또는 AI_GATEWAY_CI_REPO 설정 후
   연속 실패 저장소에서 거부·인지 후 발급 확인), Muse Code/Claude
   Code 연결 검증 (절차·실측 기록은 docs/client-verification.md)
-- 감사 보고서 제안 3순위부터: 정책 전제 실제 저장소 스캔, 증거 원본
-  위치 등록 강제, 커밋 마커-변경 종류 일치 검사
+- 감사 보고서 제안 4순위부터: 증거 원본 위치 등록 강제, 커밋
+  마커-변경 종류 일치 검사, 집계 규칙 고정
 - 0.5.0 고아 검사 감사 실클라이언트 재검증 (도구 10개 확인,
   check_entrypoint_audit 실행, 고아 있는 저장소에서 commit 토큰
-  거부·인지 후 발급 확인)
+  거부·인지 후 발급 확인), 0.6.0 정책 전제 스캔 실클라이언트
+  재검증 (없는 경로를 policy_refs에 넣고 existing_paths로 있다고
+  신고해도 거부되는지, 있는 파일·디렉터리 참조는 통과하는지 확인)

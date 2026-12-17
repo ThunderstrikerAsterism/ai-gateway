@@ -143,13 +143,15 @@ struct TokenRecord {
 /// GitHub credential + endpoint, held only by the gateway process
 /// (design 9.5 layer 1). The token comes from the environment, never
 /// from an MCP call, and is never logged or returned.
-/// How pre-check 5 obtains CI status. Production (`from_env`) is
-/// always `Auto`: the gateway queries GitHub Actions itself and a
-/// commit token is refused when the status cannot be obtained
-/// (fail-closed). `CallerReported` exists only so unit tests that do
-/// not stand up a mock API keep the old fixture semantics; there is
-/// deliberately no environment variable or MCP argument that selects
-/// it, so an AI client cannot switch the check off.
+/// How pre-checks 4 and 5 obtain repository facts. Production
+/// (`from_env`) is always `Auto`: the gateway queries GitHub itself
+/// (Actions runs for CI status, the git tree for policy-premise
+/// paths) and a commit token is refused when the facts cannot be
+/// obtained (fail-closed). `CallerReported` exists only so unit
+/// tests that do not stand up a mock API keep the old fixture
+/// semantics; there is deliberately no environment variable or MCP
+/// argument that selects it, so an AI client cannot switch the
+/// checks off.
 #[derive(Debug, Clone, PartialEq)]
 enum CiCheckMode {
     Auto,
@@ -279,10 +281,12 @@ struct TokenRequestParams {
     #[serde(default)]
     renamed_paths: Vec<String>,
     /// Paths the governing policy/instructions reference (pre-check 4).
+    /// The gateway checks them against the repository tree it fetches
+    /// itself; a trailing slash marks a directory reference.
     #[serde(default)]
     policy_refs: Vec<String>,
-    /// Paths that actually exist in the repository (pre-check 4 input;
-    /// a live repository scan is a later milestone).
+    /// Caller-reported existing paths. Not trusted (0.6.0): recorded
+    /// only as audit context; the gateway's own tree scan decides.
     #[serde(default)]
     existing_paths: Vec<String>,
     /// How many times the same CI step has failed consecutively (pre-check 5).
@@ -296,9 +300,10 @@ struct TokenRequestParams {
     /// CI lookup) and state it is recognized (pre-check 5).
     #[serde(default)]
     ci_failure_ack: Option<String>,
-    /// CI lookup target, used only when the session did not declare
-    /// one. The verdict always comes from the gateway's own GitHub
-    /// Actions query, never from caller-reported failure counts.
+    /// Repository lookup target (CI status + policy-premise tree
+    /// scan), used only when the session did not declare one. The
+    /// verdict always comes from the gateway's own GitHub query,
+    /// never from caller-reported counts or path lists.
     #[serde(default)]
     ci_owner: Option<String>,
     #[serde(default)]
@@ -1226,6 +1231,11 @@ impl Gateway {
                 "default_target": inner.github.ci_target.as_ref().map(|(o, r, b)| format!("{o}/{r}@{b}")),
                 "lookup_failure_policy": "fail-closed: commit token refused with ci_status_unavailable",
             },
+            "policy_premise_check": {
+                "source": "gateway fetches the repository tree itself; caller-reported existing_paths are not trusted",
+                "target_precedence": "session declaration > token request > AI_GATEWAY_CI_REPO",
+                "lookup_failure_policy": "fail-closed when policy_refs are given: commit token refused with policy_premise_unavailable; commits without policy_refs are unaffected by this check",
+            },
             "entrypoint_audit": {
                 "tool": "check_entrypoint_audit",
                 "purpose": "find test/check files no CI or script entrypoint reaches (orphan checks)",
@@ -1681,35 +1691,173 @@ impl Gateway {
                     serde_json::json!({"check": "evidence_inheritance", "evidence": evidence}),
                 );
             }
-            // 4. Policy premise: referenced paths must exist. Input is
-            // the caller-supplied existing-path list; a live repository
-            // scan is a later milestone.
+            // Repository lookup target shared by pre-checks 4 and 5
+            // (and the entrypoint gate). Precedence: session
+            // declaration (bound at declare time) > token request >
+            // AI_GATEWAY_CI_REPO.
+            let clean = |v: &Option<String>| {
+                v.clone()
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+            };
+            let lookup_target: Option<(String, String, String)> =
+                match (clean(&session.ci_owner), clean(&session.ci_repo)) {
+                    (Some(o), Some(r)) => Some((
+                        o,
+                        r,
+                        clean(&session.ci_branch).unwrap_or_else(|| "main".into()),
+                    )),
+                    _ => match (clean(&p.ci_owner), clean(&p.ci_repo)) {
+                        (Some(o), Some(r)) => Some((
+                            o,
+                            r,
+                            clean(&p.ci_branch).unwrap_or_else(|| "main".into()),
+                        )),
+                        _ => inner.github.ci_target.clone(),
+                    },
+                };
+            // 4. Policy premise: referenced paths must exist in the
+            // actual repository. The gateway fetches the git tree
+            // itself (audit proposal 3); caller-reported
+            // existing_paths are audit context only and never
+            // override the scan. Failure policy: fail-closed, but
+            // scoped to requests that actually cite policy_refs —
+            // a commit citing no policy premise is not blocked by
+            // this check (the CI check below still applies).
+            // Rationale: a policy premise the gateway cannot verify
+            // is exactly how retired-tree obligations survived for
+            // weeks; the remedy is cheap (declare the repository,
+            // set AI_GATEWAY_CI_REPO, or retry).
             if !p.policy_refs.is_empty() {
-                let existing: Vec<String> = p
-                    .existing_paths
-                    .iter()
-                    .filter_map(|s| normalize_path(s))
-                    .collect();
-                let mut missing: Vec<String> = Vec::new();
-                for raw_ref in &p.policy_refs {
-                    let Some(r) = normalize_path(raw_ref) else {
-                        missing.push(raw_ref.clone());
-                        continue;
-                    };
-                    let found = existing.iter().any(|e| {
-                        e == &r || e.starts_with(&format!("{r}/")) || path_within(&r, e)
-                    });
-                    if !found {
-                        missing.push(r);
+                if inner.github.ci_mode == CiCheckMode::CallerReported {
+                    // Unit-test-only path (no env/MCP switch reaches
+                    // it): keep the original fixture semantics.
+                    let existing: Vec<String> = p
+                        .existing_paths
+                        .iter()
+                        .filter_map(|s| normalize_path(s))
+                        .collect();
+                    let mut missing: Vec<String> = Vec::new();
+                    for raw_ref in &p.policy_refs {
+                        let Some(r) = normalize_path(raw_ref) else {
+                            missing.push(raw_ref.clone());
+                            continue;
+                        };
+                        let found = existing.iter().any(|e| {
+                            e == &r || e.starts_with(&format!("{r}/")) || path_within(&r, e)
+                        });
+                        if !found {
+                            missing.push(r);
+                        }
                     }
-                }
-                if !missing.is_empty() {
-                    return inner.reject_token_request_detail(
-                        now, &p, "policy_premise_mismatch",
-                        "policy/instructions reference paths that do not exist; \
-                         reconcile the policy with the actual repository first",
-                        serde_json::json!({"check": "policy_premise", "missing_refs": missing}),
-                    );
+                    if !missing.is_empty() {
+                        return inner.reject_token_request_detail(
+                            now, &p, "policy_premise_mismatch",
+                            "policy/instructions reference paths that do not exist; \
+                             reconcile the policy with the actual repository first",
+                            serde_json::json!({
+                                "check": "policy_premise",
+                                "source": "caller_reported",
+                                "missing_refs": missing,
+                            }),
+                        );
+                    }
+                } else {
+                    let Some((owner, repo, branch)) = lookup_target.clone() else {
+                        return inner.reject_token_request_detail(
+                            now, &p, "policy_premise_unavailable",
+                            "policy_refs given but no repository lookup target: \
+                             declare github_owner/github_repo in session_declare, \
+                             pass ci_owner/ci_repo, or set AI_GATEWAY_CI_REPO; \
+                             commit tokens citing a policy premise are refused \
+                             while it cannot be verified (fail-closed)",
+                            serde_json::json!({
+                                "check": "policy_premise",
+                                "source": "gateway_api",
+                                "lookup_error": "no_target",
+                                "policy_refs": p.policy_refs,
+                                "caller_reported_existing_paths": p.existing_paths.len(),
+                            }),
+                        );
+                    };
+                    if !(valid_repo_part(&owner)
+                        && valid_repo_part(&repo)
+                        && valid_branch(&branch))
+                    {
+                        return inner.reject_token_request_detail(
+                            now, &p, "policy_premise_unavailable",
+                            "repository lookup target is not a valid \
+                             owner/repo/branch; commit tokens citing a policy \
+                             premise are refused while it cannot be verified \
+                             (fail-closed)",
+                            serde_json::json!({
+                                "check": "policy_premise",
+                                "source": "gateway_api",
+                                "lookup_error": "invalid_target",
+                                "policy_refs": p.policy_refs,
+                            }),
+                        );
+                    }
+                    match fetch_repo_tree(&inner.github, &owner, &repo, &branch) {
+                        Err(e) => {
+                            return inner.reject_token_request_detail(
+                                now, &p, "policy_premise_unavailable",
+                                "gateway could not fetch the repository tree; \
+                                 commit tokens citing a policy premise are \
+                                 refused while it cannot be verified \
+                                 (fail-closed). Retry, or check \
+                                 AI_GATEWAY_GITHUB_TOKEN / network",
+                                serde_json::json!({
+                                    "check": "policy_premise",
+                                    "source": "gateway_api",
+                                    "lookup_target": format!("{owner}/{repo}@{branch}"),
+                                    "lookup_error": e,
+                                    "policy_refs": p.policy_refs,
+                                    "caller_reported_existing_paths": p.existing_paths.len(),
+                                }),
+                            );
+                        }
+                        Ok(tree) => {
+                            let missing = missing_policy_refs(&p.policy_refs, &tree);
+                            if !missing.is_empty() && tree.truncated {
+                                // An incomplete tree cannot prove a
+                                // path is missing; that is "unknown",
+                                // not a mismatch.
+                                return inner.reject_token_request_detail(
+                                    now, &p, "policy_premise_unavailable",
+                                    "repository tree response was truncated, \
+                                     so the cited policy paths cannot be \
+                                     verified; commit tokens citing a policy \
+                                     premise are refused (fail-closed)",
+                                    serde_json::json!({
+                                        "check": "policy_premise",
+                                        "source": "gateway_api",
+                                        "lookup_target": format!("{owner}/{repo}@{branch}"),
+                                        "lookup_error": "tree_truncated",
+                                        "tree_sha": tree.sha,
+                                        "unverified_refs": missing,
+                                    }),
+                                );
+                            }
+                            if !missing.is_empty() {
+                                return inner.reject_token_request_detail(
+                                    now, &p, "policy_premise_mismatch",
+                                    "policy/instructions reference paths that \
+                                     do not exist in the actual repository \
+                                     tree; reconcile the policy with the \
+                                     repository first",
+                                    serde_json::json!({
+                                        "check": "policy_premise",
+                                        "source": "gateway_api",
+                                        "lookup_target": format!("{owner}/{repo}@{branch}"),
+                                        "tree_sha": tree.sha,
+                                        "missing_refs": missing,
+                                        "caller_reported_existing_paths": p.existing_paths.len(),
+                                    }),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             // 5. Consecutive CI failure must be explicitly
@@ -1739,29 +1887,7 @@ impl Gateway {
                     }
                 }
             } else {
-                // Target precedence: session declaration (bound at
-                // declare time) > token request > AI_GATEWAY_CI_REPO.
-                let clean = |v: &Option<String>| {
-                    v.clone()
-                        .map(|x| x.trim().to_string())
-                        .filter(|x| !x.is_empty())
-                };
-                let target = match (clean(&session.ci_owner), clean(&session.ci_repo)) {
-                    (Some(o), Some(r)) => Some((
-                        o,
-                        r,
-                        clean(&session.ci_branch).unwrap_or_else(|| "main".into()),
-                    )),
-                    _ => match (clean(&p.ci_owner), clean(&p.ci_repo)) {
-                        (Some(o), Some(r)) => Some((
-                            o,
-                            r,
-                            clean(&p.ci_branch).unwrap_or_else(|| "main".into()),
-                        )),
-                        _ => inner.github.ci_target.clone(),
-                    },
-                };
-                let Some((owner, repo, branch)) = target else {
+                let Some((owner, repo, branch)) = lookup_target.clone() else {
                     return inner.reject_token_request_detail(
                         now, &p, "ci_status_unavailable",
                         "no CI lookup target: declare github_owner/github_repo in \
@@ -2320,6 +2446,117 @@ fn ci_failure_streaks(
     Ok(out)
 }
 
+// ---- Pre-check 4 (0.6.0): gateway-side policy-premise scan ----
+//
+// Audit finding (byeolmuri-history-audit, proposal 3): the
+// policy-premise check trusted the caller's existing_paths list —
+// a self-report. An AI citing a retired tree (src/App.tsx after
+// the TypeScript retirement) could simply claim the paths exist.
+// The gateway now fetches the recursive git tree itself (the path
+// built for the 0.5.0 entrypoint audit) and checks policy_refs
+// against it. Caller-reported existing_paths are audit context
+// only; when they disagree with the scan, the scan wins in both
+// directions (a claimed path that is absent is missing; a path
+// the caller omitted but the tree has, passes).
+//
+// Reference kinds: a trailing slash (or /**, /*) marks a directory
+// reference, which must resolve to a tree entry or to paths under
+// it — a file with that name does not satisfy it. A plain reference
+// resolves to a blob, a tree, or anything under it (directory
+// cited without a slash). A parent directory existing does NOT
+// make a cited file exist (docs/ present, docs/guide.md absent is
+// a mismatch). "." / "./" cite the repository root.
+//
+// Failure policy (fail-closed, scoped): no target, an invalid
+// target, a failed tree fetch, or a truncated tree that leaves a
+// cited path unverified refuses the commit token with
+// `policy_premise_unavailable` — but only when policy_refs are
+// actually cited. A commit citing no policy premise is unaffected
+// by this check. Rationale: an unverifiable premise is how
+// retired-tree obligations survived; the remedy is cheap (declare
+// the repository, set AI_GATEWAY_CI_REPO, or retry).
+
+#[derive(Debug, Clone)]
+struct RepoTree {
+    sha: String,
+    truncated: bool,
+    blobs: Vec<String>,
+    trees: Vec<String>,
+}
+
+/// Fetch the recursive git tree for a branch. Same credential rules
+/// as ci_api_get: header only, never logged or returned; without a
+/// credential this works for public repositories.
+fn fetch_repo_tree(
+    config: &GithubConfig,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Result<RepoTree, String> {
+    let tree_path = format!("/repos/{owner}/{repo}/git/trees/{branch}?recursive=1");
+    let body = ci_api_get(config, &tree_path)
+        .map_err(|e| e.replace("GitHub Actions", "GitHub tree"))?;
+    let entries = body["tree"]
+        .as_array()
+        .ok_or("GitHub tree response had no tree array")?;
+    let mut blobs = Vec::new();
+    let mut trees = Vec::new();
+    for entry in entries {
+        let Some(path) = entry["path"].as_str() else {
+            continue;
+        };
+        match entry["type"].as_str() {
+            Some("blob") => blobs.push(path.to_string()),
+            Some("tree") => trees.push(path.to_string()),
+            _ => {}
+        }
+    }
+    Ok(RepoTree {
+        sha: body["sha"].as_str().unwrap_or_default().to_string(),
+        truncated: body["truncated"].as_bool().unwrap_or(false),
+        blobs,
+        trees,
+    })
+}
+
+/// Policy references that do not resolve in the fetched tree, in
+/// citation order. See the module comment for reference kinds.
+fn missing_policy_refs(refs: &[String], tree: &RepoTree) -> Vec<String> {
+    let mut missing = Vec::new();
+    for raw_ref in refs {
+        let trimmed = raw_ref.trim().replace('\\', "/");
+        if trimmed == "." || trimmed == "./" {
+            continue; // repository root always exists
+        }
+        let directory_ref = trimmed.ends_with('/')
+            || trimmed.ends_with("/**")
+            || trimmed.ends_with("/*");
+        let base = trimmed
+            .strip_suffix("/**")
+            .or_else(|| trimmed.strip_suffix("/*"))
+            .unwrap_or(&trimmed);
+        let Some(r) = normalize_path(base) else {
+            missing.push(raw_ref.clone());
+            continue;
+        };
+        let under = |paths: &[String]| {
+            paths.iter().any(|e| e.starts_with(&format!("{r}/")))
+        };
+        let found = if directory_ref {
+            tree.trees.iter().any(|e| e == &r) || under(&tree.blobs) || under(&tree.trees)
+        } else {
+            tree.blobs.iter().any(|e| e == &r)
+                || tree.trees.iter().any(|e| e == &r)
+                || under(&tree.blobs)
+                || under(&tree.trees)
+        };
+        if !found {
+            missing.push(r);
+        }
+    }
+    missing
+}
+
 // ---- Entrypoint audit (0.5.0): orphan check detection ----
 //
 // Audit finding (byeolmuri-history-audit, proposal 2): check files
@@ -2734,22 +2971,10 @@ fn fetch_entrypoint_audit(
     repo: &str,
     branch: &str,
 ) -> Result<EntrypointAudit, String> {
-    let tree_path = format!("/repos/{owner}/{repo}/git/trees/{branch}?recursive=1");
-    let body = ci_api_get(config, &tree_path)
-        .map_err(|e| e.replace("GitHub Actions", "GitHub tree"))?;
-    let tree_sha = body["sha"].as_str().unwrap_or_default().to_string();
-    let truncated = body["truncated"].as_bool().unwrap_or(false);
-    let entries = body["tree"]
-        .as_array()
-        .ok_or("GitHub tree response had no tree array")?;
-    let mut all_paths: Vec<String> = Vec::new();
-    for entry in entries {
-        if entry["type"].as_str() == Some("blob") {
-            if let Some(path) = entry["path"].as_str() {
-                all_paths.push(path.to_string());
-            }
-        }
-    }
+    let tree = fetch_repo_tree(config, owner, repo, branch)?;
+    let tree_sha = tree.sha.clone();
+    let truncated = tree.truncated;
+    let all_paths: Vec<String> = tree.blobs.clone();
     let check_files: Vec<String> = all_paths
         .iter()
         .filter(|p| is_check_file(p))
@@ -5845,14 +6070,31 @@ mod tests {
     // ---- 0.5.0: orphan-check entrypoint audit (audit proposal 2) ----
 
     fn set_tree(mock: &MockGithub, paths: &[&str], contents: &[(&str, &str)]) {
+        // Blob entries plus derived tree (directory) entries, like
+        // the real recursive git-trees response.
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        let mut dirs: Vec<String> = Vec::new();
+        for path in paths {
+            let mut parent = path.rsplit_once('/').map(|(d, _)| d.to_string());
+            while let Some(dir) = parent {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir.clone());
+                }
+                parent = dir.rsplit_once('/').map(|(d, _)| d.to_string());
+            }
+        }
+        for dir in &dirs {
+            entries.push(serde_json::json!({"path": dir, "type": "tree"}));
+        }
+        for path in paths {
+            entries.push(serde_json::json!({"path": path, "type": "blob"}));
+        }
         let mut st = mock.state.lock().unwrap();
         st.tree = (
             200,
             serde_json::json!({
                 "sha": "tree-audit", "truncated": false,
-                "tree": paths.iter().map(|p| serde_json::json!({
-                    "path": p, "type": "blob",
-                })).collect::<Vec<_>>(),
+                "tree": entries,
             }),
         );
         st.contents = contents
@@ -6038,5 +6280,210 @@ mod tests {
         let v = g.run_entrypoint_audit(p, NOW);
         assert_eq!(v["target"], "ThunderstrikerAsterism/7f3c9a82e6d14b50@main", "{v}");
         assert_eq!(v["orphan_count"], 1, "{v}");
+    }
+
+    // ---- 0.6.0: gateway-side policy-premise scan (audit proposal 3) ----
+
+    #[test]
+    fn policy_scan_rejects_missing_ref_despite_caller_existing_paths() {
+        // The bypass the audit flagged: the caller claims the
+        // retired path exists. The gateway tree scan decides.
+        let mock = mock_github(SHA);
+        set_tree(
+            &mock,
+            &["AGENTS.md", "egui-app/src/main.rs", "src/main.rs"],
+            &[],
+        );
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let id = confirmed(&g);
+        let mut p = commit_params(&id);
+        p.policy_refs = vec!["src/App.tsx".into(), "egui-app/src/main.rs".into()];
+        p.existing_paths = vec!["src/App.tsx".into(), "egui-app/src/main.rs".into()];
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["code"], "policy_premise_mismatch", "{v}");
+        assert_eq!(v["source"], "gateway_api");
+        assert_eq!(v["missing_refs"][0], "src/App.tsx");
+        assert_eq!(v["missing_refs"].as_array().unwrap().len(), 1);
+        // The gateway fetched the tree itself, unauthenticated
+        // (public repository).
+        assert!(mock.state.lock().unwrap().requests.iter().any(|(m, path, auth, _)|
+            m == "GET" && path.contains("/git/trees/main") && auth.is_empty()));
+    }
+
+    #[test]
+    fn policy_scan_passes_existing_file_and_directory_refs() {
+        // Scan wins in the other direction too: the caller reports
+        // nothing existing, but the tree has the cited file and
+        // directories (slash and no-slash directory references).
+        let mock = mock_github(SHA);
+        set_tree(
+            &mock,
+            &["AGENTS.md", "egui-app/src/main.rs", "docs/guide.md", "src/main.rs"],
+            &[],
+        );
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        let mut p = commit_params(&id);
+        p.policy_refs = vec![
+            "AGENTS.md".into(),
+            "egui-app/".into(),
+            "egui-app/src".into(),
+            "docs/**".into(),
+            "./".into(),
+        ];
+        p.existing_paths = vec![];
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+        // Credential never reaches the audit log.
+        let inner = g.inner.lock().unwrap();
+        let mut stmt = inner
+            .db
+            .prepare("SELECT COALESCE(detail_json,'') FROM audit_log")
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(rows.iter().all(|r| !r.contains("ghp_test_secret")));
+    }
+
+    #[test]
+    fn policy_scan_distinguishes_directory_and_file_refs() {
+        let mock = mock_github(SHA);
+        set_tree(&mock, &["AGENTS.md", "docs/guide.md", "src/main.rs"], &[]);
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let id = confirmed(&g);
+        // Directory reference to a file: type mismatch is missing.
+        let mut p = commit_params(&id);
+        p.policy_refs = vec!["AGENTS.md/".into()];
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["code"], "policy_premise_mismatch", "{v}");
+        assert_eq!(v["missing_refs"][0], "AGENTS.md");
+        // Parent directory existing does not make a cited file exist.
+        let mut p = commit_params(&id);
+        p.policy_refs = vec!["docs/missing.md".into(), "docs/guide.md".into()];
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["code"], "policy_premise_mismatch", "{v}");
+        assert_eq!(v["missing_refs"][0], "docs/missing.md");
+        assert_eq!(v["missing_refs"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn policy_scan_lookup_failure_is_fail_closed_only_with_refs() {
+        let mock = mock_github(SHA);
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.tree = (403, serde_json::json!({"message": "rate limited"}));
+        }
+        let g = gateway_with_mock(":memory:", &mock, Some("ghp_test_secret"));
+        let id = confirmed(&g);
+        // Citing a premise the gateway cannot verify: refused, even
+        // though the caller claims the path exists.
+        let mut p = commit_params(&id);
+        p.policy_refs = vec!["AGENTS.md".into()];
+        p.existing_paths = vec!["AGENTS.md".into()];
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["code"], "policy_premise_unavailable", "{v}");
+        assert!(v["lookup_error"].as_str().unwrap().contains("403"), "{v}");
+        // No policy_refs: this check does not block the commit
+        // (the entrypoint audit only warns on the same outage).
+        let v = g.request_token(commit_params(&id), NOW);
+        assert_eq!(v["verdict"], "ISSUED", "{v}");
+    }
+
+    #[test]
+    fn policy_scan_without_target_and_truncated_tree_are_unavailable() {
+        // No target anywhere + cited refs: fail-closed, not a pass.
+        let mock = mock_github(SHA);
+        set_tree(&mock, &["AGENTS.md", "src/main.rs"], &[]);
+        let g = Gateway::open_with_config(
+            ":memory:",
+            GithubConfig {
+                token: None,
+                api_base: mock.base.clone(),
+                ci_target: None,
+                ci_mode: CiCheckMode::Auto,
+            },
+        )
+        .unwrap();
+        let id = confirmed(&g);
+        let mut p = commit_params(&id);
+        p.policy_refs = vec!["AGENTS.md".into()];
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["code"], "policy_premise_unavailable", "{v}");
+        assert_eq!(v["lookup_error"], "no_target");
+        // Naming the target in the token request resolves it.
+        let mut p = commit_params(&id);
+        p.policy_refs = vec!["AGENTS.md".into()];
+        p.ci_owner = Some("ThunderstrikerAsterism".into());
+        p.ci_repo = Some("ai-gateway".into());
+        assert_eq!(g.request_token(p, NOW)["verdict"], "ISSUED");
+
+        // Truncated tree: an unverified path is "unknown", not a
+        // proven mismatch.
+        let mock = mock_github(SHA);
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.tree = (
+                200,
+                serde_json::json!({
+                    "sha": "tree-truncated", "truncated": true,
+                    "tree": [{"path": "AGENTS.md", "type": "blob"}],
+                }),
+            );
+        }
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let id = confirmed(&g);
+        let mut p = commit_params(&id);
+        p.policy_refs = vec!["src/App.tsx".into()];
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["code"], "policy_premise_unavailable", "{v}");
+        assert_eq!(v["lookup_error"], "tree_truncated");
+        assert_eq!(v["unverified_refs"][0], "src/App.tsx");
+        // A cited path present even in the truncated tree passes.
+        let mut p = commit_params(&id);
+        p.policy_refs = vec!["AGENTS.md".into()];
+        assert_eq!(g.request_token(p, NOW)["verdict"], "ISSUED");
+    }
+
+    #[test]
+    fn policy_scan_session_target_wins_over_token_request_target() {
+        // A session bound to one repository cannot be redirected to
+        // another at token time to make a premise resolve.
+        let mock = mock_github(SHA);
+        set_tree(&mock, &["AGENTS.md", "src/main.rs"], &[]);
+        let g = gateway_with_mock(":memory:", &mock, None);
+        let v = g.declare(
+            SessionDeclareParams {
+                goal: "policy target binding".into(),
+                scope_paths: vec!["src".into()],
+                forbidden: vec![],
+                base_sha: SHA.into(),
+                github_owner: Some("ThunderstrikerAsterism".into()),
+                github_repo: Some("7f3c9a82e6d14b50".into()),
+                github_branch: Some("main".into()),
+            },
+            NOW,
+        );
+        let id = v["session_id"].as_str().unwrap().to_string();
+        let v = g.confirm(
+            InstructionConfirmParams {
+                session_id: id.clone(),
+                restated_constraints: "승인 없는 폐기 금지, 증거는 SHA에 묶는다".into(),
+            },
+            NOW,
+        );
+        assert_eq!(v["verdict"], "CONFIRMED", "{v}");
+        let mut p = commit_params(&id);
+        p.policy_refs = vec!["src/App.tsx".into()];
+        p.ci_owner = Some("someone".into());
+        p.ci_repo = Some("other-repo".into());
+        let v = g.request_token(p, NOW);
+        assert_eq!(v["code"], "policy_premise_mismatch", "{v}");
+        assert_eq!(
+            v["lookup_target"],
+            "ThunderstrikerAsterism/7f3c9a82e6d14b50@main"
+        );
     }
 }
